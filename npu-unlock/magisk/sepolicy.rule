@@ -1,0 +1,6 @@
+# Magisk sepolicy.rule - applied by Magisk before post-fs-data, every boot.
+# npu-unlock.sh appends the exact rules it saw in dmesg to /data/local/tmp/npu-sepolicy.rule;
+# copy those lines here (module dir is /data/adb/modules/npu_unlock_rp6/).
+# Starter guesses (harmless if redundant; delete any that magiskpolicy rejects):
+allow su fastrpc_device:chr_file { read write open ioctl };
+allow su fastrpc_device:dir search;
