@@ -142,7 +142,7 @@ public class MainActivity extends Activity {
 
         append("[app] HexFiber v" + versionName);
         append("[app] device: " + devSummary + (deviceOk ? " -> RP6 ok" : " -> NOT a Retroid Pocket 6 (buttons disabled)"));
-        append("[app] stock RP6, no Magisk, no wipe: tap 'Prepare (no Magisk)', then paste the copied line into Handheld Settings -> Advanced -> Run script as Root");
+        append("[app] stock RP6, no Magisk, no wipe: tap 'Prepare (no Magisk)' -> it saves Downloads/HexFiber.sh; pick that file in Handheld Settings -> Advanced -> Run script as Root");
         checkForUpdate(false);
     }
 
@@ -309,8 +309,8 @@ public class MainActivity extends Activity {
         append("[app] no working su. Diagnosis:");
         if (mgr.isEmpty() && !suSeen) {
             append("[app]  -> no root manager app installed and no su file exists: this device is NOT rooted.");
-            append("[app]  -> NO MAGISK NEEDED: tap 'Prepare (no Magisk)' - it stages the payload and copies one line.");
-            append("[app]     Paste that line into Handheld Settings -> Advanced -> Run script as Root, run it,");
+            append("[app]  -> NO MAGISK NEEDED: tap 'Prepare (no Magisk)' - it saves a self-contained script to Downloads/HexFiber.sh.");
+            append("[app]     Pick that file in Handheld Settings -> Advanced -> Run script as Root (no pasting), run it,");
             append("[app]     come back and tap 'Read report'. Nothing is wiped, unlocked or flashed.");
             append("[app]  -> (optional) full Magisk: patch init_boot.img, fastboot flash init_boot, reboot, then Root check.");
         } else if (suSeen) {
@@ -463,7 +463,88 @@ public class MainActivity extends Activity {
         if (list != null) for (String n : list) copyAsset("magisk/" + n, new File(mg, n));
     }
 
-    /** Stages the payload in app external storage and copies the one line to paste in Handheld Settings. */
+    private static final String PICKER_SCRIPT = "/storage/emulated/0/Download/HexFiber.sh";
+    private static final String PICKER_REPORT = "/storage/emulated/0/Download/HexFiber-report.txt";
+
+    private static byte[] readAll(InputStream in) throws IOException {
+        java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[16384];
+        int n;
+        while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+        return bo.toByteArray();
+    }
+
+    private static String wrap76(String s) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.length(); i += 76) {
+            sb.append(s, i, Math.min(s.length(), i + 76)).append('\n');
+        }
+        return sb.toString();
+    }
+
+    /** Embeds one asset into the script as base64 so the script needs no other file. */
+    private void embedAsset(StringBuilder sb, String assetPath, String dstRel) throws IOException {
+        String b64;
+        try (InputStream in = getAssets().open(assetPath)) {
+            b64 = wrap76(java.util.Base64.getEncoder().encodeToString(readAll(in)));
+        }
+        sb.append("u '").append(dstRel).append("' <<'HFEOF'\n").append(b64).append("HFEOF\n");
+    }
+
+    /**
+     * Builds HexFiber.sh: a single self-contained file to pick in
+     * Handheld Settings -> Advanced -> Run script as Root. Payload is embedded as base64,
+     * so it works from any copy the picker makes; it runs the full unlock and writes the report.
+     */
+    private String buildRootScript(File report) throws IOException {
+        StringBuilder sb = new StringBuilder();
+        sb.append("#!/system/bin/sh\n");
+        sb.append("# HexFiber v").append(versionName).append(" - root runner for Handheld Settings -> Advanced -> Run script as Root.\n");
+        sb.append("# Self-contained: the payload is embedded below (base64), so any copy of this file works.\n");
+        sb.append("D=/data/local/tmp/hf\n");
+        sb.append("REP='").append(report.getAbsolutePath()).append("'\n");
+        sb.append("DL='").append(PICKER_REPORT).append("'\n");
+        sb.append("rm -rf \"$D\" && mkdir -p \"$D/magisk\" || { echo '[hexfiber] cannot create /data/local/tmp/hf - is this running as root?'; exit 1; }\n");
+        sb.append("u() { base64 -d > \"$D/$1\"; }\n");
+        embedAsset(sb, "npu_unlock", "npu_unlock");
+        embedAsset(sb, "npu-unlock.sh", "npu-unlock.sh");
+        embedAsset(sb, "hexfiber_npu.ko", "hexfiber_npu.ko");
+        String[] mag = getAssets().list("magisk");
+        if (mag != null) for (String n : mag) embedAsset(sb, "magisk/" + n, "magisk/" + n);
+        sb.append("chmod 755 \"$D/npu_unlock\" \"$D/npu-unlock.sh\"\n");
+        sb.append("chmod 644 \"$D/hexfiber_npu.ko\" \"$D\"/magisk/* 2>/dev/null\n");
+        sb.append("{\n");
+        sb.append("  echo \"== HexFiber v").append(versionName).append(" root run: uid=$(id -u) selinux=$(getenforce 2>/dev/null) ==\"\n");
+        sb.append("  sh \"$D/npu-unlock.sh\" all\n");
+        sb.append("  echo \"[hexfiber] script exit $?\"\n");
+        sb.append("} 2>&1 | tee \"$REP\"\n");
+        sb.append("cp \"$REP\" \"$DL\" 2>/dev/null\n");
+        sb.append("echo \"[hexfiber] report written: $REP\"\n");
+        return sb.toString();
+    }
+
+    /** Writes HexFiber.sh where the system file picker can browse it (public Download, then storage root). */
+    private List<File> writePickerScript(String script) {
+        List<File> saved = new ArrayList<>();
+        byte[] data = script.getBytes(StandardCharsets.UTF_8);
+        for (String p : new String[]{PICKER_SCRIPT, "/storage/emulated/0/HexFiber.sh"}) {
+            try {
+                File f = new File(p);
+                File par = f.getParentFile();
+                if (par != null && !par.exists()) par.mkdirs();
+                try (OutputStream os = new FileOutputStream(f)) {
+                    os.write(data);
+                }
+                f.setReadable(true, false);
+                saved.add(f);
+            } catch (Exception e) {
+                append("[app] could not write " + p + ": " + e);
+            }
+        }
+        return saved;
+    }
+
+    /** Stages the payload, writes a self-contained HexFiber.sh to Download, and shows where to pick it. */
     private void prepareBuiltinRoot() {
         pool.execute(() -> {
             try {
@@ -471,44 +552,50 @@ public class MainActivity extends Activity {
                 File hf = hfDir();
                 stageAssets(hf);
                 File report = new File(ext, "report.txt");
-                String sh = "#!/system/bin/sh\n"
-                        + "# HexFiber launcher for Handheld Settings -> Advanced -> Run script as Root.\n"
-                        + "S='" + ext.getAbsolutePath() + "'\n"
-                        + "D=/data/local/tmp/hf\n"
-                        + "rm -rf \"$D\"; mkdir -p \"$D\" || exit 1\n"
-                        + "cp -r \"$S/hf/.\" \"$D/\" || exit 1\n"
-                        + "chmod -R 755 \"$D\"\n"
-                        + "sh \"$D/npu-unlock.sh\" all 2>&1 | tee \"" + report.getAbsolutePath() + "\"\n";
+                String script = buildRootScript(report);
+                List<File> saved = writePickerScript(script);
                 File go = new File(hf, ROOT_HELPER);
                 try (OutputStream os = new FileOutputStream(go)) {
-                    os.write(sh.getBytes(StandardCharsets.UTF_8));
+                    os.write(script.getBytes(StandardCharsets.UTF_8));
                 }
                 String cmd = "sh " + go.getAbsolutePath();
-                copyText("HexFiber root command", cmd);
-                append("[app] staged payload -> " + hf);
-                append("[app] == paste this ONE line into Handheld Settings -> Advanced -> Run script as Root ==");
-                append("[app] " + cmd);
-                append("[app] (copied to clipboard) When it finishes, come back and tap 'Read report'.");
+                copyText("HexFiber script path", saved.isEmpty() ? cmd : saved.get(0).getAbsolutePath());
+                append("[app] built self-contained HexFiber.sh (" + (script.length() / 1024) + " KB, payload embedded)");
+                if (saved.isEmpty()) {
+                    append("[app] public folders not writable from the app - the same script is at:");
+                    append("[app]   " + go.getAbsolutePath());
+                    append("[app] copy it into Download (any file manager) and pick it in Handheld Settings");
+                } else {
+                    append("[app] == script saved - in Handheld Settings -> Advanced -> Run script as Root: ==");
+                    for (File f : saved) append("[app]   pick " + f.getAbsolutePath() + " (" + f.length() + " bytes)");
+                    append("[app] (file picker: Downloads -> HexFiber.sh; the path is copied to clipboard)");
+                }
+                append("[app] it needs no other file or paste: it stages the payload under /data/local/tmp/hf and runs the full unlock");
+                append("[app] when it finishes, come back and tap 'Read report'");
             } catch (Exception e) {
                 append("[app] prepare failed: " + e);
             }
         });
     }
 
-    /** Shows the report the root run wrote (report.txt next to the staged payload). */
+    /** Shows the report the root run wrote (app external report.txt, or the copy in Download). */
     private void readReport() {
         try {
             File ext = getExternalFilesDir(null);
             File rep = ext == null ? null : new File(ext, "report.txt");
             if (rep == null || !rep.exists() || rep.length() == 0) {
-                append("[app] no report yet - run the prepared line in Handheld Settings first");
+                File dl = new File(PICKER_REPORT);
+                if (dl.exists() && dl.length() > 0) rep = dl;
+            }
+            if (rep == null || !rep.exists() || rep.length() == 0) {
+                append("[app] no report yet - pick Downloads/HexFiber.sh in Handheld Settings -> Advanced -> Run script as Root, run it, then tap 'Read report'");
                 return;
             }
             String t;
             try (InputStream in = new java.io.FileInputStream(rep)) {
                 t = readStream(in);
             }
-            append("[app] == last run report (" + rep.length() + " bytes) ==");
+            append("[app] == last run report (" + rep.length() + " bytes, " + rep.getName() + ") ==");
             append(t.trim());
         } catch (Exception e) {
             append("[app] read report failed: " + e);

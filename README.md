@@ -6,7 +6,7 @@ Turns the **Hexagon NPU (cDSP) on in RAM** on a **Retroid Pocket 6** and puts cD
 > **Retroid Pocket 6 only.** HexFiber checks `ro.board.platform`/`ro.soc.model` (kalama/SM8550) + the
 > Retroid/Pocket 6 model string and disables its buttons on anything else.
 
-## How to run it (v0.5.0) — 4 steps, nothing gets wiped
+## How to run it (v0.6.0) — 4 steps, nothing gets wiped
 
 Same idea as the **AYN Thor NPU Kit**: the RP6 ships a hidden **Run script as Root** entry in
 **Handheld Settings → Advanced**, and HexFiber does everything through it. Bootloader stays locked, data
@@ -14,15 +14,16 @@ stays put, nothing is written to any partition — a reboot puts the device back
 
 1. On the RP6 open **[Releases → latest](../../releases/latest)** → download **`HexFiber.apk`** → install it
    (allow "install unknown apps" for the browser once). If you installed the earlier "RP6 NPU" app, uninstall it first.
-2. Open **HexFiber** → tap **Prepare (no Magisk)**. It stages the payload into the app's own folder and
-   copies **one line** to the clipboard (the line is also printed on screen).
-3. Open the RP6's **Handheld Settings → Advanced → Run script as Root**, paste the line, run it.
+2. Open **HexFiber** → tap **Prepare (no Magisk)**. It writes a single self-contained script,
+   **`HexFiber.sh`**, into **Download** (and a copy at the storage root); the payload is embedded inside it.
+3. Open the RP6's **Handheld Settings → Advanced → Run script as Root** — it asks you to **pick a script
+   file**: choose **Downloads → HexFiber.sh** (or `/sdcard/HexFiber.sh`). No pasting needed.
 4. Back in **HexFiber**, tap **Read report** to see what happened.
 
-The one line looks like:
+The script saves where it was written on screen:
 
 ```
-sh /storage/emulated/0/Android/data/gg.superbot.rp6npu/files/hf/go.sh
+/storage/emulated/0/Download/HexFiber.sh   (also /storage/emulated/0/HexFiber.sh)
 ```
 
 ### What that run does
@@ -43,7 +44,7 @@ the cDSP device. `hexfiber_npu.ko` — a 6 KB hand-built kernel module in `npu-u
 that one word in the running kernel's device tree and asks the kernel to create the device; then the stock
 Qualcomm driver boots `cdsp.mdt` as usual. Nothing is written to storage; a restart clears it.
 
-## Honest status of v0.5.0
+## Honest status of v0.6.0
 
 - The app, CI build and the runtime-module route are **written and build clean**, but the RP6 activation step
   has **not been run on a real RP6 yet** — the same caveat as every version so far. Paste the **Read report**
@@ -66,8 +67,8 @@ If the RP6 is already rooted (Magisk / KernelSU / APatch), `Full run`, `Status`,
 
 | button | what it does |
 |---|---|
-| **Prepare (no Magisk)** | stages binary + script + `hexfiber_npu.ko` into app storage, writes `go.sh`, copies the one line for Handheld Settings → Run script as Root |
-| **Read report** | shows `report.txt`, the output the root run tee'd to storage |
+| **Prepare (no Magisk)** | stages the payload and writes a self-contained `HexFiber.sh` (base64 payload embedded) to `Download/` + storage root, ready to pick in Handheld Settings → Run script as Root |
+| **Read report** | shows the report the root run wrote (app `report.txt`, or the copy in `Download/HexFiber-report.txt`) |
 | **Full run** | (needs su) env → nodes → libs → activate → unlock (+ live sepolicy self-fix) → perf → status/probe |
 | **Status** | current cDSP PD state + capability probes |
 | **Unlock** | just `remote_session_control(UNSIGNED_MODULE, domain 3, enable=1)` |

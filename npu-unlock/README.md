@@ -15,17 +15,21 @@ does the same guard (`HEXFIBER_FORCE=1` overrides).
 ## Run without Magisk (the recommended way)
 
 The RP6 ships **Handheld Settings → Advanced → Run script as Root** — the stock root entry, same kind of
-thing as AYN's "Run script as Root" that Thor NPU Kit uses. HexFiber stages everything and gives you one line.
+thing as AYN's "Run script as Root" that Thor NPU Kit uses. The picker wants a **file**, so HexFiber writes one.
 
-1. HexFiber → **Prepare (no Magisk)** (copies the line to the clipboard):
+The entry opens a **file picker** (no text box), so `Prepare` writes a script you can pick:
+
+1. HexFiber → **Prepare (no Magisk)**. It builds **`HexFiber.sh`** — one file with the whole payload
+   embedded as base64 (binary, `npu-unlock.sh`, `hexfiber_npu.ko`, `magisk/`) — and saves it at:
    ```
-   sh /storage/emulated/0/Android/data/gg.superbot.rp6npu/files/hf/go.sh
+   /storage/emulated/0/Download/HexFiber.sh     (copy also at /storage/emulated/0/HexFiber.sh)
    ```
-2. Paste into **Handheld Settings → Advanced → Run script as Root** → run.
+2. **Handheld Settings → Advanced → Run script as Root** → pick **Downloads → HexFiber.sh** → run.
 3. HexFiber → **Read report**.
 
-`go.sh` copies the staged payload to `/data/local/tmp/hf`, chmods it, runs `npu-unlock.sh all` and
-tee's the output to `Android/data/gg.superbot.rp6npu/files/report.txt` (what **Read report** shows).
+The script needs no other file: it decodes the embedded payload to `/data/local/tmp/hf`, chmods it, runs
+`npu-unlock.sh all`, and tee's the output to `Android/data/gg.superbot.rp6npu/files/report.txt` (what
+**Read report** shows) plus a copy at `Download/HexFiber-report.txt`.
 
 ### Steps and what "ok" looks like
 
@@ -70,7 +74,7 @@ installed root manager, an `ls -l` of every `su` path, then probes each path and
 | `cDSP did not reach running` | driver refused firmware start (bad start can reboot the RP6) | save work, reboot, send dmesg lines from report |
 | `still failing ... part defective / cdsp_status: 0` | `frpc-adsprpc.ko` PART_COMP fuse gate (see puzzled-pancake/rp6-npu-unlock §4.4) | next patch: bypass at runtime |
 | `ENOENT` / `cannot exec` on `su` | no Magisk — use **Prepare (no Magisk)**, not the su buttons | |
-| `no report yet` | the Handheld Settings run never happened / failed before tee | run the copied line again |
+| `no report yet` | the Handheld Settings run never happened / failed before tee | pick `Downloads/HexFiber.sh` in Run script as Root and run it again |
 
 ## QNN consumer notes (after the unlock is green)
 
