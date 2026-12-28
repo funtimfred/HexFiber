@@ -2,6 +2,8 @@ package gg.superbot.rp6npu;
 
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.graphics.Typeface;
@@ -44,11 +46,22 @@ import java.util.concurrent.TimeUnit;
  */
 public class MainActivity extends Activity {
     private static final String DIR = "/data/local/tmp/npu-unlock";
+    private static final String ROOT_HELPER = "go.sh";
     private static final String REPO = "funtimfred/HexFiber";
     private static final String API_LATEST = "https://api.github.com/repos/" + REPO + "/releases/latest";
     private static final String[] SU_CANDIDATES = {
             "/debug_ramdisk/su", "/system/bin/su", "/system/xbin/su", "/sbin/su",
-            "/su/bin/su", "/magisk/.core/bin/su", "su"
+            "/su/bin/su", "/magisk/.core/bin/su", "/data/adb/ksu/bin/su",
+            "/data/adb/ap/bin/su", "/data/adb/apd/su", "su"
+    };
+    private static final String[][] ROOT_MANAGERS = {
+            {"Magisk", "com.topjohnwu.magisk"},
+            {"Magisk Alpha", "io.github.vvb2060.magisk"},
+            {"Magisk fork", "io.github.huskydg.magisk"},
+            {"KernelSU", "me.weishu.kernelsu"},
+            {"KernelSU Next", "com.rifsxd.ksunext"},
+            {"APatch", "me.bmax.apatch"},
+            {"SukiSU", "com.sukisu.ultra"},
     };
 
     private final ExecutorService pool = Executors.newSingleThreadExecutor();
@@ -100,14 +113,11 @@ public class MainActivity extends Activity {
         root.addView(dev);
 
         root.addView(row(taskBtn("Full run", "all"), taskBtn("Status", "status"), taskBtn("Unlock", "unlock")));
-        root.addView(row(taskBtn("Perf", "perf"), taskBtn("Boot module", "module"), btn("Clear", this::clearLog)));
-
+        root.addView(row(taskBtn("Perf", "perf"), taskBtn("env", "env"), taskBtn("Boot module", "module")));
+        root.addView(row(btn("Root check", () -> pool.execute(this::rootCheck)), btn("Copy log", this::copyLog),
+                btn("Clear", this::clearLog)));
         updateBtn = btn("Update", this::onUpdateClick);
-        root.addView(row(btn("Root check", () -> pool.execute(() -> {
-            suPath = null;
-            String s = ensureRoot();
-            append("[app] root: " + (s != null ? "OK (" + s + ")" : "NOT available - see hints above"));
-        })), taskBtn("env", "env"), updateBtn));
+        root.addView(row(btn("Prepare (no Magisk)", this::prepareBuiltinRoot), btn("Read report", this::readReport), updateBtn));
 
         if (!deviceOk) {
             root.addView(btn("Force enable on this device", () -> {
@@ -132,6 +142,7 @@ public class MainActivity extends Activity {
 
         append("[app] HexFiber v" + versionName);
         append("[app] device: " + devSummary + (deviceOk ? " -> RP6 ok" : " -> NOT a Retroid Pocket 6 (buttons disabled)"));
+        append("[app] stock RP6, no Magisk, no wipe: tap 'Prepare (no Magisk)', then paste the copied line into Handheld Settings -> Advanced -> Run script as Root");
         checkForUpdate(false);
     }
 
@@ -222,16 +233,17 @@ public class MainActivity extends Activity {
 
     private String ensureRoot() {
         if (suPath != null) return suPath;
-        append("[app] root: probing for su - approve the Superuser prompt when Magisk shows it");
+        append("[app] root: probing for su - approve the Superuser prompt when Magisk/KernelSU shows it");
         for (String c : SU_CANDIDATES) {
             Process p;
             try {
                 p = new ProcessBuilder(c, "-c", "id -u").redirectErrorStream(true).start();
             } catch (IOException e) {
-                append("[app] root: " + c + " -> not found");
+                String m = e.getMessage() == null ? e.toString() : e.getMessage();
+                append("[app] root: " + c + " -> cannot exec: " + trim(m, 160));
                 continue;
             }
-            append("[app] root: " + c + " -> launched, waiting up to 90s for Magisk approval");
+            append("[app] root: " + c + " -> launched, waiting up to 90s for approval");
             try {
                 if (!p.waitFor(90, TimeUnit.SECONDS)) {
                     p.destroy();
@@ -245,37 +257,112 @@ public class MainActivity extends Activity {
                     append("[app] root: OK via " + c + " (uid " + txt + ")");
                     return suPath;
                 }
-                append("[app] root: " + c + " -> exit " + rc + (txt.isEmpty() ? " (denied?)" : " -> " + txt));
+                append("[app] root: " + c + " -> exit " + rc + (txt.isEmpty() ? " (denied?)" : " -> " + trim(txt, 200)));
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return null;
             } catch (IOException e) {
-                append("[app] root: " + c + " -> read failed: " + e.getMessage());
+                append("[app] root: " + c + " -> read failed: " + e);
             }
         }
         rootHints();
         return null;
     }
 
-    private void rootHints() {
-        String mp = magiskPackage();
-        append("[app] root: no working su found. Things to check:");
-        append("[app]  1) Magisk app: " + (mp != null ? "installed (" + mp + ")"
-                : "not visible (not installed, or hidden/repackaged)"));
-        append("[app]  2) Magisk -> Superuser: is HexFiber listed? Turn it on (or remove the entry to force a fresh prompt).");
-        append("[app]  3) Magisk -> Settings -> Superuser access: must be 'Apps and ADB'.");
-        append("[app]  4) Allow 'Display over other apps' for Magisk, or pull down notifications while su runs - on Android 11+ a background request can arrive as a silent notification.");
-        append("[app]  5) If Magisk is hidden (renamed), unhide it, grant HexFiber, then tap Root check.");
+    // Non-root scan of what the app can see, then the real su probe.
+    private void rootCheck() {
+        suPath = null;
+        append("[app] == Root check ==");
+        append("[app] selinux: " + orQ(sh("getenforce")) + " | app uid: " + orQ(sh("id -u")));
+        append("[app] root manager app: " + (managerNames().isEmpty() ? "none installed/visible" : managerNames()));
+        append("[app] su candidates on disk:");
+        for (String c : SU_CANDIDATES) {
+            if ("su".equals(c)) {
+                String w = sh("command -v su 2>/dev/null || which su 2>/dev/null");
+                append("[app]   su on PATH -> " + (w.isEmpty() ? "missing" : w));
+            } else {
+                String r = sh("if [ -e '" + c + "' ] || [ -L '" + c + "' ]; then ls -l '" + c + "' 2>&1 | tr -s ' '; else echo missing; fi");
+                append("[app]   " + c + " -> " + orQ(r));
+            }
+        }
+        append("[app]   /data/adb -> " + orQ(sh("ls -ld /data/adb 2>&1")));
+        String s = ensureRoot();
+        append("[app] root: " + (s != null ? "OK (" + s + ")" : "NOT available - see diagnosis above"));
     }
 
-    private String magiskPackage() {
-        for (String pkg : new String[]{"com.topjohnwu.magisk", "io.github.vvb2060.magisk", "io.github.huskydg.magisk"}) {
-            try {
-                getPackageManager().getPackageInfo(pkg, 0);
-                return pkg;
-            } catch (Exception ignored) { }
+    private static String orQ(String s) { return s == null || s.isEmpty() ? "?" : s; }
+
+    private static String sh(String cmd) {
+        try {
+            Process p = new ProcessBuilder("/system/bin/sh", "-c", cmd).redirectErrorStream(true).start();
+            String t = readStream(p.getInputStream());
+            p.waitFor();
+            return t.trim();
+        } catch (Exception e) {
+            return "sh failed: " + e;
         }
-        return null;
+    }
+
+    private void rootHints() {
+        String mgr = managerNames();
+        boolean suSeen = suOnDisk();
+        append("[app] no working su. Diagnosis:");
+        if (mgr.isEmpty() && !suSeen) {
+            append("[app]  -> no root manager app installed and no su file exists: this device is NOT rooted.");
+            append("[app]  -> NO MAGISK NEEDED: tap 'Prepare (no Magisk)' - it stages the payload and copies one line.");
+            append("[app]     Paste that line into Handheld Settings -> Advanced -> Run script as Root, run it,");
+            append("[app]     come back and tap 'Read report'. Nothing is wiped, unlocked or flashed.");
+            append("[app]  -> (optional) full Magisk: patch init_boot.img, fastboot flash init_boot, reboot, then Root check.");
+        } else if (suSeen) {
+            append("[app]  -> su exists on disk but was not granted. Magisk -> Superuser access = 'Apps and ADB';");
+            append("[app]     allow 'Display over other apps' for Magisk; check the notification shade for the prompt;");
+            append("[app]     remove HexFiber's entry in Magisk -> Superuser so it asks again.");
+            append("[app]     KernelSU/APatch/SukiSU: open that manager app -> Superuser -> grant HexFiber.");
+        } else {
+            append("[app]  -> root manager app found (" + mgr + ") but no su file is visible/executable.");
+            append("[app]     Open " + mgr + " once so its setup finishes (it installs su), then tap Root check again.");
+        }
+    }
+
+    private boolean suOnDisk() {
+        for (String c : SU_CANDIDATES) {
+            if ("su".equals(c)) continue;
+            if (!sh("[ -e '" + c + "' ] || [ -L '" + c + "' ] && echo y").isEmpty()) return true;
+        }
+        return !sh("command -v su 2>/dev/null || which su 2>/dev/null").isEmpty();
+    }
+
+    private String managerNames() {
+        StringBuilder sb = new StringBuilder();
+        for (String[] m : ROOT_MANAGERS) {
+            if (pkgInstalled(m[1])) sb.append(sb.length() > 0 ? ", " : "").append(m[0]);
+        }
+        return sb.toString();
+    }
+
+    private boolean pkgInstalled(String pkg) {
+        try {
+            getPackageManager().getPackageInfo(pkg, 0);
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private void copyLog() {
+        String text = logBuf.toString();
+        if (text.isEmpty()) {
+            append("[app] log is empty - nothing to copy");
+            return;
+        }
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm == null) throw new IllegalStateException("no clipboard service");
+            cm.setPrimaryClip(ClipData.newPlainText("HexFiber log", text));
+            append("[app] log copied (" + text.length() + " chars) - paste it in chat");
+        } catch (Exception e) {
+            append("[app] copy failed: " + e + " (select the text by hand instead)");
+        }
     }
 
     private int runRoot(String cmd) {
@@ -328,16 +415,12 @@ public class MainActivity extends Activity {
 
     private boolean pushPayload() throws IOException {
         File base = getFilesDir();
-        copyAsset("npu_unlock", new File(base, "npu_unlock"));
-        copyAsset("npu-unlock.sh", new File(base, "npu-unlock.sh"));
-        File mg = new File(base, "magisk");
-        mg.mkdirs();
-        String[] list = getAssets().list("magisk");
-        if (list != null) for (String n : list) copyAsset("magisk/" + n, new File(mg, n));
+        stageAssets(base);
 
         String cmd = "mkdir -p " + DIR + "/magisk"
                 + " && cp " + base + "/npu_unlock " + DIR + "/npu_unlock"
                 + " && cp " + base + "/npu-unlock.sh " + DIR + "/npu-unlock.sh"
+                + " && cp " + base + "/hexfiber_npu.ko " + DIR + "/hexfiber_npu.ko"
                 + " && cp " + base + "/magisk/* " + DIR + "/magisk/"
                 + " && chmod 755 " + DIR + "/npu_unlock " + DIR + "/npu-unlock.sh"
                 + " && echo '[app] payload pushed to " + DIR + " uid:' $(id -u)";
@@ -357,6 +440,86 @@ public class MainActivity extends Activity {
             int n;
             while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
         }
+    }
+
+    // ---------------- no-Magisk path: Retroid's built-in "Run script as Root" ----------------
+
+    private File hfDir() throws IOException {
+        File ext = getExternalFilesDir(null);
+        if (ext == null) throw new IOException("no external files dir");
+        File hf = new File(ext, "hf");
+        if (!hf.exists() && !hf.mkdirs()) throw new IOException("cannot create " + hf);
+        return hf;
+    }
+
+    private void stageAssets(File dir) throws IOException {
+        dir.mkdirs();
+        copyAsset("npu_unlock", new File(dir, "npu_unlock"));
+        copyAsset("npu-unlock.sh", new File(dir, "npu-unlock.sh"));
+        copyAsset("hexfiber_npu.ko", new File(dir, "hexfiber_npu.ko"));
+        File mg = new File(dir, "magisk");
+        mg.mkdirs();
+        String[] list = getAssets().list("magisk");
+        if (list != null) for (String n : list) copyAsset("magisk/" + n, new File(mg, n));
+    }
+
+    /** Stages the payload in app external storage and copies the one line to paste in Handheld Settings. */
+    private void prepareBuiltinRoot() {
+        pool.execute(() -> {
+            try {
+                File ext = getExternalFilesDir(null);
+                File hf = hfDir();
+                stageAssets(hf);
+                File report = new File(ext, "report.txt");
+                String sh = "#!/system/bin/sh\n"
+                        + "# HexFiber launcher for Handheld Settings -> Advanced -> Run script as Root.\n"
+                        + "S='" + ext.getAbsolutePath() + "'\n"
+                        + "D=/data/local/tmp/hf\n"
+                        + "rm -rf \"$D\"; mkdir -p \"$D\" || exit 1\n"
+                        + "cp -r \"$S/hf/.\" \"$D/\" || exit 1\n"
+                        + "chmod -R 755 \"$D\"\n"
+                        + "sh \"$D/npu-unlock.sh\" all 2>&1 | tee \"" + report.getAbsolutePath() + "\"\n";
+                File go = new File(hf, ROOT_HELPER);
+                try (OutputStream os = new FileOutputStream(go)) {
+                    os.write(sh.getBytes(StandardCharsets.UTF_8));
+                }
+                String cmd = "sh " + go.getAbsolutePath();
+                copyText("HexFiber root command", cmd);
+                append("[app] staged payload -> " + hf);
+                append("[app] == paste this ONE line into Handheld Settings -> Advanced -> Run script as Root ==");
+                append("[app] " + cmd);
+                append("[app] (copied to clipboard) When it finishes, come back and tap 'Read report'.");
+            } catch (Exception e) {
+                append("[app] prepare failed: " + e);
+            }
+        });
+    }
+
+    /** Shows the report the root run wrote (report.txt next to the staged payload). */
+    private void readReport() {
+        try {
+            File ext = getExternalFilesDir(null);
+            File rep = ext == null ? null : new File(ext, "report.txt");
+            if (rep == null || !rep.exists() || rep.length() == 0) {
+                append("[app] no report yet - run the prepared line in Handheld Settings first");
+                return;
+            }
+            String t;
+            try (InputStream in = new java.io.FileInputStream(rep)) {
+                t = readStream(in);
+            }
+            append("[app] == last run report (" + rep.length() + " bytes) ==");
+            append(t.trim());
+        } catch (Exception e) {
+            append("[app] read report failed: " + e);
+        }
+    }
+
+    private void copyText(String label, String text) {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null) cm.setPrimaryClip(ClipData.newPlainText(label, text));
+        } catch (Exception ignored) { }
     }
 
     // ---------------- update manager ----------------

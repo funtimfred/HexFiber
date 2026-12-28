@@ -1,53 +1,109 @@
 # HexFiber
 
-Experimental app + CLI that flips the **Hexagon NPU (cDSP, domain 3)** on the **Retroid Pocket 6** into unsigned-module mode so you can drive it from your own code / QNN HTP.
+Turns the **Hexagon NPU (cDSP) on in RAM** on a **Retroid Pocket 6** and puts cDSP domain 3 into
+**unsigned-module mode** so your own code / QNN HTP can drive it — **no wipe, no PC, no Magisk, no flashing**.
 
-> **Retroid Pocket 6 only.** HexFiber checks the device (`ro.board.platform`/`ro.soc.model` = SM8550 "kalama" + Retroid/Pocket 6 model string) and disables its buttons on anything else.
+> **Retroid Pocket 6 only.** HexFiber checks `ro.board.platform`/`ro.soc.model` (kalama/SM8550) + the
+> Retroid/Pocket 6 model string and disables its buttons on anything else.
 
-## Install (on the RP6)
+## How to run it (v0.5.0) — 4 steps, nothing gets wiped
 
-1. Open **[Releases → latest](../../releases/latest)** on the handheld and download **`HexFiber.apk`** → install (allow "install unknown apps" for the browser once).
-2. **Uninstall the older "RP6 NPU" app first** if you installed it — it was signed with a throwaway key, so this build cannot install over it. After this, updates install over each other normally.
-3. Open **HexFiber** → tap **Root check** → approve the Magisk Superuser prompt.
-4. Tap **Full run**, read the log. If the unlock is OK, tap **Boot module** and reboot.
+Same idea as the **AYN Thor NPU Kit**: the RP6 ships a hidden **Run script as Root** entry in
+**Handheld Settings → Advanced**, and HexFiber does everything through it. Bootloader stays locked, data
+stays put, nothing is written to any partition — a reboot puts the device back exactly as it was.
+
+1. On the RP6 open **[Releases → latest](../../releases/latest)** → download **`HexFiber.apk`** → install it
+   (allow "install unknown apps" for the browser once). If you installed the earlier "RP6 NPU" app, uninstall it first.
+2. Open **HexFiber** → tap **Prepare (no Magisk)**. It stages the payload into the app's own folder and
+   copies **one line** to the clipboard (the line is also printed on screen).
+3. Open the RP6's **Handheld Settings → Advanced → Run script as Root**, paste the line, run it.
+4. Back in **HexFiber**, tap **Read report** to see what happened.
+
+The one line looks like:
+
+```
+sh /storage/emulated/0/Android/data/gg.superbot.rp6npu/files/hf/go.sh
+```
+
+### What that run does
+
+```
+== env        board/soc/build/SELinux/kernel; RP6 guard
+== nodes      /dev/fastrpc*, every remoteproc (adsp / mss / hexagon-npu)
+== libs       libcdsprpc.so, libQnnHtp.so, libQnnHtpV73Stub.so
+== activate   flips the DT status word in RAM (hexfiber_npu.ko) -> kernel creates 32300000.* -> starts cDSP
+== unlock     remote_session_control(UNSIGNED_MODULE, domain 3, 1), SELinux permissive for this boot if needed
+== perf       pins cdsp/nsp/htp devfreq to its top step + performance governor
+== status     capability probes (expect arch_ver 73, UNSIGNED PD)
+```
+
+**`activate` is the Thor trick** (from [daniel-h-0/thor-npu-kit](https://github.com/daniel-h-0/thor-npu-kit)):
+stock firmware boots with `/soc/remoteproc-cdsp@32300000` set to `status = "no"`, so Linux never creates
+the cDSP device. `hexfiber_npu.ko` — a 6 KB hand-built kernel module in `npu-unlock/module/` — changes
+that one word in the running kernel's device tree and asks the kernel to create the device; then the stock
+Qualcomm driver boots `cdsp.mdt` as usual. Nothing is written to storage; a restart clears it.
+
+## Honest status of v0.5.0
+
+- The app, CI build and the runtime-module route are **written and build clean**, but the RP6 activation step
+  has **not been run on a real RP6 yet** — the same caveat as every version so far. Paste the **Read report**
+  text if something is red and it gets fixed.
+- `hexfiber_npu.ko` targets Android 13's frozen 5.15 module interface (`android13-8`), the same KMI the
+  Thor NPU Kit module uses. If the RP6's kernel refuses it, the report prints the kernel's own reason
+  (`version magic` / `disagrees about version of symbol`), and the module is rebuilt against the right one.
+- Independent RP6 reverse-engineering ([puzzled-pancake/rp6-npu-unlock](https://github.com/puzzled-pancake/rp6-npu-unlock))
+  found a second gate: `frpc-adsprpc.ko` checks a "PART_COMP" fuse bit in `fastrpc_get_cdsp_status()` and can
+  refuse userspace sessions ("part defective"). If `== unlock` dies with that message after `activate` says
+  `cDSP running`, that gate is the next thing to patch at runtime.
+- Bringing up a DSP the vendor ships disabled can panic and reboot the RP6 on a bad start. Save your stuff.
+
+## Fallback: Magisk / su
+
+If the RP6 is already rooted (Magisk / KernelSU / APatch), `Full run`, `Status`, `Unlock`, `Perf`,
+`Boot module` and `Root check` work through `su` as before.
 
 ## Buttons
 
 | button | what it does |
 |---|---|
-| **Full run** | env → nodes → libs → unlock (+ live sepolicy self-fix) → perf → status/probe |
-| **Status** | current cDSP PD state + capability probes (expect `arch_ver 73`, UNSIGNED PD) |
+| **Prepare (no Magisk)** | stages binary + script + `hexfiber_npu.ko` into app storage, writes `go.sh`, copies the one line for Handheld Settings → Run script as Root |
+| **Read report** | shows `report.txt`, the output the root run tee'd to storage |
+| **Full run** | (needs su) env → nodes → libs → activate → unlock (+ live sepolicy self-fix) → perf → status/probe |
+| **Status** | current cDSP PD state + capability probes |
 | **Unlock** | just `remote_session_control(UNSIGNED_MODULE, domain 3, enable=1)` |
 | **Perf** | pins cdsp/nsp/htp devfreq to its top step + performance governor |
-| **Boot module** | installs the Magisk module `npu_unlock_rp6` (binary + saved sepolicy rules) → reboot |
-| **Root check** | probes every `su` path and explains what Magisk needs |
-| **env** | device props, SELinux state, uid |
-| **Update** | checks GitHub Releases, downloads the new APK and opens the installer in-app |
+| **Boot module** | (needs Magisk) installs module `npu_unlock_rp6` with binary + saved sepolicy rules → reboot |
+| **Root check** | scans SELinux, installed root-manager apps and every `su` path, probes each, ends with a one-line diagnosis |
+| **Copy log** | copies the on-screen log to the clipboard |
+| **env** | device props, SELinux state, uid, kernel |
+| **Update** | checks GitHub Releases, downloads and opens the installer in-app |
 
 ## Update manager
 
-The **Update** button (and a silent check on launch) asks GitHub for `funtimfred/HexFiber`'s latest release. If its tag (`vX.Y.Z`) is newer than the installed `versionName`, the button turns into **Install vX.Y.Z**: it downloads `HexFiber.apk` to app storage and hands it to the system installer through a small built-in content provider. Builds are signed with a key kept in `npu-unlock/signing/hexfiber.jks` (auto-generated on the first CI run), so each new version installs straight over the old one.
-
-## No Magisk prompt appeared?
-
-- Magisk → **Superuser**: is HexFiber listed? Turn it on, or delete its entry so Magisk asks again.
-- Magisk → **Settings → Superuser access** = **Apps and ADB**.
-- Allow **Display over other apps** for Magisk, or watch the notification shade when `su` runs — on Android 11+ a background request can arrive as a silent notification.
-- If Magisk is hidden/repackaged, unhide it, then tap **Root check** again. The log shows every `su` path it tried and why each failed.
+The **Update** button (and a silent check at launch) reads `funtimfred/HexFiber`'s latest release; when its tag
+is newer it turns into **Install vX.Y.Z**, downloads the APK to app storage and hands it to the system
+installer through a small built-in content provider. Builds are signed with the key in
+`npu-unlock/signing/hexfiber.jks`, so each new version installs over the old one.
 
 ## Repo layout
 
 ```
-.github/workflows/build-apk.yml   CI: NDK build → Gradle → Release v<version> with HexFiber.apk
+.github/workflows/build-apk.yml   CI: NDK builds npu_unlock + hexfiber_npu.ko -> Gradle -> Release v<version>
 npu-unlock/
   app/        Android app source (Java, no AndroidX, minSdk 26)
+  module/     hexfiber_npu.c — in-RAM cDSP switch (Android 13 5.15 KMI, NDK clang, no kernel tree)
   src/        npu_unlock.c — arm64 probe/unlock CLI (dlsym on libcdsprpc.so)
-  script/     npu-unlock.sh — on-device driver (env, unlock, sepolicy, perf, module)
-  magisk/     Magisk boot module files
-  signing/    stable signing key, added by CI on first run
+  script/     npu-unlock.sh — on-device driver (env, nodes, libs, activate, unlock, perf, status, module)
+  magisk/     optional Magisk boot module files
+  signing/    stable signing key
   README.md   deeper notes: error table, QNN consumer steps, known unknowns
 ```
 
-## Build it yourself
+## Credits
 
-Push to `main` (or Actions → **build-apk** → Run workflow): CI installs JDK 17 + SDK 34 + NDK r27c, builds `npu_unlock`, stages assets, runs `gradle assembleDebug` and publishes the Release `v<versionName>` with `HexFiber.apk`. Bump `versionName`/`versionCode` in `npu-unlock/app/build.gradle` to cut a new version.
+- [daniel-h-0/thor-npu-kit](https://github.com/daniel-h-0/thor-npu-kit) — runtime DT-flip kernel module + the
+  built-in-root-service workflow this mirrors (GPL-2.0).
+- [puzzled-pancake/rp6-npu-unlock](https://github.com/puzzled-pancake/rp6-npu-unlock) — the RP6 cDSP lock
+  write-up (node path, `status = "no"` flipper, panic-by-design driver, PART_COMP fuse gate).
+- [schindlershadow/retroid-pocket-6-root](https://github.com/schindlershadow/retroid-pocket-6-root) — where the
+  stock **Handheld Settings → Advanced → Run script as Root** entry is documented.

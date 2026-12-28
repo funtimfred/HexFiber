@@ -67,10 +67,21 @@ jobs:
       - name: Build npu_unlock (arm64-v8a)
         run: make CC="${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
 
+      - name: Build hexfiber_npu.ko (in-RAM cDSP switch, NDK clang only, no kernel tree)
+        run: |
+          CLANG="${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          "$CLANG" --target=aarch64-linux-gnu -std=gnu11 -O2 -Wall -Wextra -Werror \
+            -ffreestanding -fno-builtin -fno-pic -fno-common -mgeneral-regs-only -ffixed-x18 \
+            -mbranch-protection=bti -fno-stack-protector -fno-asynchronous-unwind-tables \
+            -fno-unwind-tables -fno-addrsig -fno-ident -fno-jump-tables \
+            -c module/hexfiber_npu.c -o hexfiber_npu.ko
+          ls -la hexfiber_npu.ko
+          file hexfiber_npu.ko
+
       - name: Stage assets for the APK
         run: |
           mkdir -p app/src/main/assets/magisk
-          cp npu_unlock script/npu-unlock.sh app/src/main/assets/
+          cp npu_unlock script/npu-unlock.sh hexfiber_npu.ko app/src/main/assets/
           cp magisk/module.prop magisk/post-fs-data.sh magisk/service.sh magisk/sepolicy.rule app/src/main/assets/magisk/
           ls -la app/src/main/assets app/src/main/assets/magisk
 
