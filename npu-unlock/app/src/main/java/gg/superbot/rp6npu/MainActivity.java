@@ -465,6 +465,7 @@ public class MainActivity extends Activity {
 
     private static final String PICKER_SCRIPT = "/storage/emulated/0/Download/HexFiber.sh";
     private static final String PICKER_REPORT = "/storage/emulated/0/Download/HexFiber-report.txt";
+    private static final String PICKER_REPORT2 = "/storage/emulated/0/HexFiber-report.txt";
 
     private static byte[] readAll(InputStream in) throws IOException {
         java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
@@ -485,41 +486,75 @@ public class MainActivity extends Activity {
     /** Embeds one asset into the script as base64 so the script needs no other file. */
     private void embedAsset(StringBuilder sb, String assetPath, String dstRel) throws IOException {
         String b64;
+        long size;
         try (InputStream in = getAssets().open(assetPath)) {
-            b64 = wrap76(java.util.Base64.getEncoder().encodeToString(readAll(in)));
+            byte[] raw = readAll(in);
+            size = raw.length;
+            b64 = wrap76(java.util.Base64.getEncoder().encodeToString(raw));
         }
         sb.append("u '").append(dstRel).append("' <<'HFEOF'\n").append(b64).append("HFEOF\n");
+        sb.append("sz '").append(dstRel).append("' ").append(size).append("\n");
     }
 
     /**
      * Builds HexFiber.sh: a single self-contained file to pick in
      * Handheld Settings -> Advanced -> Run script as Root. Payload is embedded as base64,
-     * so it works from any copy the picker makes; it runs the full unlock and writes the report.
+     * so it works from any copy the picker makes; it runs the full unlock and writes the report
+     * to several locations (logging starts before the first risky command).
      */
     private String buildRootScript(File report) throws IOException {
+        File internal = new File(getFilesDir(), "report.txt");
         StringBuilder sb = new StringBuilder();
         sb.append("#!/system/bin/sh\n");
         sb.append("# HexFiber v").append(versionName).append(" - root runner for Handheld Settings -> Advanced -> Run script as Root.\n");
         sb.append("# Self-contained: the payload is embedded below (base64), so any copy of this file works.\n");
+        sb.append("# Output goes to /data/local/tmp/hf-report.txt and is copied to the app + Download when done.\n");
         sb.append("D=/data/local/tmp/hf\n");
-        sb.append("REP='").append(report.getAbsolutePath()).append("'\n");
-        sb.append("DL='").append(PICKER_REPORT).append("'\n");
-        sb.append("rm -rf \"$D\" && mkdir -p \"$D/magisk\" || { echo '[hexfiber] cannot create /data/local/tmp/hf - is this running as root?'; exit 1; }\n");
-        sb.append("u() { base64 -d > \"$D/$1\"; }\n");
+        sb.append("LOG=/data/local/tmp/hf-report.txt\n");
+        sb.append("REP_INT='").append(internal.getAbsolutePath()).append("'\n");
+        sb.append("REP_APP='").append(report.getAbsolutePath()).append("'\n");
+        sb.append("REP_DL='").append(PICKER_REPORT).append("'\n");
+        sb.append("REP_DL2='").append(PICKER_REPORT2).append("'\n");
+        sb.append("rm -f \"$LOG\" 2>/dev/null || LOG=/storage/emulated/0/HexFiber-report.txt\n");
+        sb.append("mkdir -p \"$D/magisk\" 2>/dev/null || { D=/data/local/tmp/hf-$$; mkdir -p \"$D/magisk\" 2>/dev/null; }\n");
+        sb.append("b64d() {\n");
+        sb.append("  if command -v base64 >/dev/null 2>&1; then base64 -d; return $?; fi\n");
+        sb.append("  if command -v toybox >/dev/null 2>&1; then toybox base64 -d; return $?; fi\n");
+        sb.append("  if [ -x /system/bin/toybox ]; then /system/bin/toybox base64 -d; return $?; fi\n");
+        sb.append("  if command -v busybox >/dev/null 2>&1; then busybox base64 -d; return $?; fi\n");
+        sb.append("  cat >/dev/null 2>&1; return 127\n");
+        sb.append("}\n");
+        sb.append("u() { b64d > \"$D/$1\"; }\n");
+        sb.append("sz() { s=$(wc -c < \"$D/$1\" 2>/dev/null | tr -d ' '); [ \"$s\" = \"$2\" ] && echo \"[hf] payload ok: $1 ($s bytes)\" || echo \"[hf] payload BAD: $1 got ${s:-0} want $2 (base64 decoder missing or script truncated)\"; }\n");
+        sb.append("publish() {\n");
+        sb.append("  for t in \"$REP_INT\" \"$REP_APP\" \"$REP_DL\" \"$REP_DL2\"; do\n");
+        sb.append("    [ \"$t\" != \"$LOG\" ] || continue\n");
+        sb.append("    [ -d \"$(dirname \"$t\")\" ] || mkdir -p \"$(dirname \"$t\")\" 2>/dev/null\n");
+        sb.append("    if cat \"$LOG\" > \"$t\" 2>/dev/null; then chmod 644 \"$t\" 2>/dev/null; chmod 666 \"$t\" 2>/dev/null; fi\n");
+        sb.append("  done\n");
+        sb.append("}\n");
+        sb.append("{\n");
+        sb.append("  echo \"== HexFiber v").append(versionName).append(" root run ==\"\n");
+        sb.append("  echo \"[hf] date=$(date 2>/dev/null) uid=$(id -u 2>&1) id=$(id 2>&1)\"\n");
+        sb.append("  echo \"[hf] selinux=$(getenforce 2>/dev/null) kernel=$(uname -r 2>/dev/null) shell=$0\"\n");
+        sb.append("  echo \"[hf] device=$(getprop ro.product.manufacturer 2>/dev/null) $(getprop ro.product.model 2>/dev/null) board=$(getprop ro.board.platform 2>/dev/null)\"\n");
+        sb.append("  echo \"[hf] PATH=$PATH\"\n");
+        sb.append("  echo \"[hf] tools: base64=$(command -v base64 2>/dev/null || echo MISSING) toybox=$(command -v toybox 2>/dev/null || echo MISSING) tee=$(command -v tee 2>/dev/null || echo MISSING) insmod=$(command -v insmod 2>/dev/null || echo MISSING) setenforce=$(command -v setenforce 2>/dev/null || echo MISSING)\"\n");
+        sb.append("  echo \"[hf] stage dir: $D writable=$( [ -w \"$D/magisk\" ] && echo yes || echo NO )\"\n");
         embedAsset(sb, "npu_unlock", "npu_unlock");
         embedAsset(sb, "npu-unlock.sh", "npu-unlock.sh");
         embedAsset(sb, "hexfiber_npu.ko", "hexfiber_npu.ko");
         String[] mag = getAssets().list("magisk");
         if (mag != null) for (String n : mag) embedAsset(sb, "magisk/" + n, "magisk/" + n);
-        sb.append("chmod 755 \"$D/npu_unlock\" \"$D/npu-unlock.sh\"\n");
-        sb.append("chmod 644 \"$D/hexfiber_npu.ko\" \"$D\"/magisk/* 2>/dev/null\n");
-        sb.append("{\n");
-        sb.append("  echo \"== HexFiber v").append(versionName).append(" root run: uid=$(id -u) selinux=$(getenforce 2>/dev/null) ==\"\n");
+        sb.append("  chmod 755 \"$D/npu_unlock\" \"$D/npu-unlock.sh\"\n");
+        sb.append("  chmod 644 \"$D/hexfiber_npu.ko\" \"$D\"/magisk/* 2>/dev/null\n");
+        sb.append("  echo \"[hf] running npu-unlock.sh all\"\n");
         sb.append("  sh \"$D/npu-unlock.sh\" all\n");
         sb.append("  echo \"[hexfiber] script exit $?\"\n");
-        sb.append("} 2>&1 | tee \"$REP\"\n");
-        sb.append("cp \"$REP\" \"$DL\" 2>/dev/null\n");
-        sb.append("echo \"[hexfiber] report written: $REP\"\n");
+        sb.append("} 2>&1 | tee \"$LOG\"\n");
+        sb.append("publish\n");
+        sb.append("for t in \"$LOG\" \"$REP_INT\" \"$REP_APP\" \"$REP_DL\" \"$REP_DL2\"; do [ -s \"$t\" ] && echo \"[hf] saved: $t ($(wc -c < \"$t\" | tr -d ' ') bytes)\"; done\n");
+        sb.append("echo \"[hexfiber] done\"\n");
         return sb.toString();
     }
 
@@ -578,24 +613,40 @@ public class MainActivity extends Activity {
         });
     }
 
-    /** Shows the report the root run wrote (app external report.txt, or the copy in Download). */
+    /** Shows the newest report the root run wrote: app internal/external dir, Download, or storage root. */
     private void readReport() {
         try {
+            List<File> cands = new ArrayList<>();
+            cands.add(new File(getFilesDir(), "report.txt"));
             File ext = getExternalFilesDir(null);
-            File rep = ext == null ? null : new File(ext, "report.txt");
-            if (rep == null || !rep.exists() || rep.length() == 0) {
-                File dl = new File(PICKER_REPORT);
-                if (dl.exists() && dl.length() > 0) rep = dl;
+            if (ext != null) cands.add(new File(ext, "report.txt"));
+            cands.add(new File(PICKER_REPORT));
+            cands.add(new File(PICKER_REPORT2));
+            StringBuilder diag = new StringBuilder();
+            java.text.SimpleDateFormat fmt = new java.text.SimpleDateFormat("MM-dd HH:mm:ss", Locale.US);
+            File best = null;
+            for (File f : cands) {
+                String state;
+                if (f.exists() && f.length() > 0) {
+                    state = f.length() + " bytes, " + fmt.format(new java.util.Date(f.lastModified()));
+                    if (best == null || f.lastModified() > best.lastModified()) best = f;
+                } else {
+                    state = f.exists() ? "empty" : "missing";
+                }
+                diag.append("[app]   ").append(f.getAbsolutePath()).append(" : ").append(state).append('\n');
             }
-            if (rep == null || !rep.exists() || rep.length() == 0) {
-                append("[app] no report yet - pick Downloads/HexFiber.sh in Handheld Settings -> Advanced -> Run script as Root, run it, then tap 'Read report'");
+            if (best == null) {
+                append("[app] no report yet - looked in:");
+                append(diag.toString().trim());
+                append("[app] if the Handheld Settings runner showed its own output or an error, screenshot or copy that too");
+                append("[app] otherwise: tap 'Prepare (no Magisk)' again and re-run the new HexFiber.sh - it logs from its first line");
                 return;
             }
             String t;
-            try (InputStream in = new java.io.FileInputStream(rep)) {
+            try (InputStream in = new java.io.FileInputStream(best)) {
                 t = readStream(in);
             }
-            append("[app] == last run report (" + rep.length() + " bytes, " + rep.getName() + ") ==");
+            append("[app] == last run report (" + best.length() + " bytes, " + best.getAbsolutePath() + ") ==");
             append(t.trim());
         } catch (Exception e) {
             append("[app] read report failed: " + e);

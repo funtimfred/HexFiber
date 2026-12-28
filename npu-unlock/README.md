@@ -28,8 +28,11 @@ The entry opens a **file picker** (no text box), so `Prepare` writes a script yo
 3. HexFiber → **Read report**.
 
 The script needs no other file: it decodes the embedded payload to `/data/local/tmp/hf`, chmods it, runs
-`npu-unlock.sh all`, and tee's the output to `Android/data/gg.superbot.rp6npu/files/report.txt` (what
-**Read report** shows) plus a copy at `Download/HexFiber-report.txt`.
+`npu-unlock.sh all`, and logs everything from its first line. The log lands in `/data/local/tmp/hf-report.txt`
+and is then copied to the app's internal `files/report.txt`, `Android/data/gg.superbot.rp6npu/files/report.txt`,
+`Download/HexFiber-report.txt` and `/sdcard/HexFiber-report.txt`. **Read report** shows the newest copy and, when
+none exists, lists every path it checked. Before touching the module the log records uid, SELinux, PATH, which of
+`base64`/`tee`/`insmod`/`setenforce` exist, and the decoded size of each payload file — so an early stop is visible.
 
 ### Steps and what "ok" looks like
 
