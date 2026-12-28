@@ -4,7 +4,18 @@
 #   sh npu-unlock.sh [all|env|nodes|libs|activate|unlock|perf|status|module]
 
 set -u
-DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd) || DIR=/data/local/tmp
+PATH=/system/bin:/system/xbin:/vendor/bin:$PATH
+export PATH
+# v1.4: no dirname dependency (the Handheld Settings runner PATH can be bare); the ${0%/*} form works when $0 is a path
+if [ -n "${NPU_DIR:-}" ]; then
+  DIR="$NPU_DIR"
+else
+  case "${0:-}" in
+    */*) DIR="${0%/*}" ;;
+    *)   DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd) || DIR=/data/local/tmp ;;
+  esac
+fi
+[ -n "$DIR" ] || DIR=/data/local/tmp
 BIN="$DIR/npu_unlock"
 RULE="$DIR/npu-sepolicy.rule"
 

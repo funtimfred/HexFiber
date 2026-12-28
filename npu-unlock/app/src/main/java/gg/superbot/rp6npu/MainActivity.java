@@ -574,24 +574,50 @@ public class MainActivity extends Activity {
                 """.replace("@VER@", versionName);
     }
 
-    /** Small launcher: Handheld Settings picks this; it just hands over to hexfiber/run.sh next to the payload. */
+    /** Small launcher: Handheld Settings picks this; it hands over to hexfiber/run.sh next to the payload.
+     *  v1.4: tries every candidate folder, chmod -R 777 if the runner cannot read it, logs what it sees. */
     private String buildLauncherScript() {
         return """
                 #!/system/bin/sh
                 # HexFiber v@VER@ launcher - pick this in Handheld Settings -> Advanced -> Run script as Root.
                 # Payload lives in Download/hexfiber/ (also copied to /storage/emulated/0/hexfiber/).
-                T1=/storage/emulated/0/HexFiber-trace.txt
-                T2=/data/local/tmp/hf-trace.txt
-                P=/storage/emulated/0/Download/hexfiber
-                [ -f "$P/run.sh" ] || P=/storage/emulated/0/hexfiber
-                echo "[trace] $(date 2>/dev/null) launcher start arg0=$0 P=$P" >> "$T1" 2>/dev/null
-                echo "[trace] $(date 2>/dev/null) launcher start arg0=$0 P=$P" >> "$T2" 2>/dev/null
-                if [ -f "$P/run.sh" ]; then
-                  sh "$P/run.sh" "$P"
+                PATH=/system/bin:/system/xbin:/vendor/bin:$PATH
+                export PATH
+                TR=/storage/emulated/0/HexFiber-trace.txt
+                TR2=/data/local/tmp/hf-trace.txt
+                RP=/storage/emulated/0/HexFiber-report.txt
+                RP2=/storage/emulated/0/Download/HexFiber-report.txt
+                ap() { for f in "$TR" "$TR2" "$RP" "$RP2"; do echo "$1" >> "$f" 2>/dev/null; done; }
+                echo "[trace] $(date 2>/dev/null) launcher v@VER@ start arg0=$0" >> "$TR" 2>/dev/null
+                echo "[trace] $(date 2>/dev/null) launcher v@VER@ start arg0=$0" >> "$TR2" 2>/dev/null
+                ap "== HexFiber launcher v@VER@ =="
+                ap "uid=$(id -u 2>&1) pwd=$(pwd 2>/dev/null) arg0=$0"
+                FOUND=""
+                for P in /storage/emulated/0/Download/hexfiber /storage/emulated/0/hexfiber /storage/emulated/0/Android/data/gg.superbot.rp6npu/files/hf; do
+                  [ -n "$FOUND" ] && break
+                  ap "candidate $P"
+                  ap "  stat: $(ls -ld "$P" 2>&1)"
+                  if [ -r "$P/run.sh" ]; then FOUND="$P"; ap "  run.sh readable"; break; fi
+                  if [ -d "$P" ]; then
+                    ap "  dir exists but run.sh not readable -> chmod -R 777"
+                    ap "  $(chmod -R 777 "$P" 2>&1)"
+                    ap "  after chmod: $(ls -l "$P" 2>&1)"
+                    if [ -r "$P/run.sh" ]; then FOUND="$P"; ap "  run.sh readable after chmod"; break; fi
+                  else
+                    ap "  folder missing"
+                  fi
+                done
+                if [ -n "$FOUND" ]; then
+                  ap "running: sh $FOUND/run.sh $FOUND"
+                  sh "$FOUND/run.sh" "$FOUND"
+                  ap "[trace] launcher done rc=$?"
                 else
-                  echo "[trace] run.sh NOT FOUND in Download/hexfiber or /storage/emulated/0/hexfiber" >> "$T1" 2>/dev/null
-                  echo "[trace] run.sh NOT FOUND" >> "$T2" 2>/dev/null
-                  echo "HexFiber launcher ran, but hexfiber/run.sh was not found. arg0=$0" > /storage/emulated/0/HexFiber-report.txt 2>/dev/null
+                  ap "HexFiber launcher ran, but hexfiber/run.sh was not found. arg0=$0"
+                  ap "-- ls /storage/emulated/0 --"
+                  ap "$(ls -l /storage/emulated/0 2>&1)"
+                  ap "-- ls /storage/emulated/0/Download --"
+                  ap "$(ls -l /storage/emulated/0/Download 2>&1)"
+                  echo "[trace] run.sh NOT FOUND in any candidate" >> "$TR" 2>/dev/null
                 fi
                 """.replace("@VER@", versionName);
     }
@@ -606,6 +632,8 @@ public class MainActivity extends Activity {
         return """
                 #!/system/bin/sh
                 # HexFiber v@VER@ full run (in Download/hexfiber/ next to npu_unlock + npu-unlock.sh).
+                PATH=/system/bin:/system/xbin:/vendor/bin:$PATH
+                export PATH
                 P="$1"
                 [ -n "$P" ] || P=/storage/emulated/0/Download/hexfiber
                 T=/storage/emulated/0/HexFiber-trace.txt
@@ -677,7 +705,7 @@ public class MainActivity extends Activity {
                   chmod 755 "$D/npu_unlock" "$D/npu-unlock.sh" 2>&1
                   chmod 644 "$D/hexfiber_npu.ko" "$D"/magisk/* 2>/dev/null
                   echo "[hf] running npu-unlock.sh all"
-                  sh "$D/npu-unlock.sh" all
+                  NPU_DIR="$D" sh "$D/npu-unlock.sh" all
                   echo "[hexfiber] script exit $?"
                 }
                 if command -v tee >/dev/null 2>&1; then
@@ -748,6 +776,8 @@ public class MainActivity extends Activity {
                         try (OutputStream os = new FileOutputStream(new File(d, "run.sh"))) {
                             os.write(runScript.getBytes(StandardCharsets.UTF_8));
                         }
+                        openTree(d);
+                        append("[app] payload perms opened: " + d + " (run.sh canRead=" + new File(d, "run.sh").canRead() + ")");
                         dirs.add(d);
                     } catch (Exception e) {
                         append("[app] could not stage " + p + ": " + e);
@@ -785,10 +815,22 @@ public class MainActivity extends Activity {
                     append("[app] payload folder: " + d.getAbsolutePath() + " -> " + shortList(d));
                 }
                 append("[app] v1.2.0: probe writes to every sink with builtins only (no /data/local/tmp or cat needed); run.sh picks a writable workdir");
+                append("[app] v1.4.0: payload folder + files chmod'd world-readable; launcher tries 3 folders, chmods, logs what root sees");
             } catch (Exception e) {
                 append("[app] prepare failed: " + e);
             }
         });
+    }
+
+    /** v1.4: files the app writes to shared storage are 0660 (app uid). Give the root runner o+r (o+rx for dirs + scripts). */
+    private void openTree(File f) {
+        f.setReadable(true, false);
+        f.setWritable(true, false);
+        if (f.isDirectory() || f.getName().endsWith(".sh") || f.getName().equals("npu_unlock")) {
+            f.setExecutable(true, false);
+        }
+        File[] fs = f.isDirectory() ? f.listFiles() : null;
+        if (fs != null) for (File c : fs) openTree(c);
     }
 
     private static String shortList(File d) {

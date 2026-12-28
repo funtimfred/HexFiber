@@ -6,7 +6,7 @@ Turns the **Hexagon NPU (cDSP) on in RAM** on a **Retroid Pocket 6** and puts cD
 > **Retroid Pocket 6 only.** HexFiber checks `ro.board.platform`/`ro.soc.model` (kalama/SM8550) + the
 > Retroid/Pocket 6 model string and disables its buttons on anything else.
 
-## How to run it (v1.3.0) — probe first, then the full run
+## How to run it (v1.4.0) — Prepare, pick HexFiber.sh, Read report
 
 Same idea as the **AYN Thor NPU Kit**: the RP6 ships a hidden **Run script as Root** entry in
 **Handheld Settings → Advanced**, and HexFiber does everything through it. Bootloader stays locked, data
@@ -14,7 +14,7 @@ stays put, nothing is written to any partition — a reboot puts the device back
 
 1. On the RP6 open **[Releases → latest](../../releases/latest)** → download **`HexFiber.apk`** → install it
    (allow "install unknown apps" for the browser once). If you installed the earlier "RP6 NPU" app, uninstall it first.
-2. Open **HexFiber** → tap **Prepare (no Magisk)**. It now writes:
+2. Open **HexFiber** → tap **Prepare (no Magisk)**. It writes the payload folder **and** world-readables them (v1.4: files an app writes to shared storage are owner-only 0660, which the root runner could not read — that is why v1.2–1.3 said "hexfiber/run.sh was not found"). Files:
    ```
    /storage/emulated/0/Download/HexFiber-probe.sh   tiny 1.5 KB test script
    /storage/emulated/0/Download/HexFiber.sh         0.5 KB launcher
@@ -25,7 +25,9 @@ stays put, nothing is written to any partition — a reboot puts the device back
    It takes under a second and writes `HexFiber-probe.txt` (uid, SELinux mode, tools, which paths root could write).
 4. Back in **HexFiber** → **Read report** (pops up in a dialog with Close / Copy / Import file...). If it shows the
    probe output, the runner works and every problem is inside the run script — paste that dialog here.
-5. **STEP 2 — full run.** Pick **Downloads → HexFiber.sh** in the same settings entry, then **Read report** again.
+5. **STEP 2 — full run.** Pick **Downloads → HexFiber.sh** in the same settings entry (the **HexFiber.sh** you see at the storage root, under the Retroid Pocket 6 folder list, is the same launcher — either one works). Then **Read report** again.
+
+**v1.4.0:** fixed "HexFiber launcher ran, but hexfiber/run.sh was not found". The payload folder and every file in it are now chmod'd world-readable (+x on dirs/scripts) by Prepare; the launcher tries three candidate folders (`Download/hexfiber`, `/storage/emulated/0/hexfiber`, `Android/data/.../files/hf`), runs `chmod -R 777` itself if a folder exists but `run.sh` is not readable, and — if it still cannot find it — writes the `ls -l` of both storage folders into the report so the next paste shows exactly what the root runner sees. `npu-unlock.sh` no longer needs `dirname` and sets its own PATH.
 
 **v1.3.0:** **Read report** now prefers the full run report (`HexFiber-report.txt` / `report.txt`) over the short probe/tiny/trace breadcrumbs, so the dialog after STEP 2 shows the whole run (`env → nodes → libs → activate → unlock → perf → status`). If the full report is missing or unreadable it falls back to probe/tiny/trace as before.
 
