@@ -12,7 +12,9 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.IBinder;
 import android.os.Looper;
+import android.os.Parcel;
 import android.provider.Settings;
 import android.view.View;
 import android.widget.Button;
@@ -76,6 +78,8 @@ public class MainActivity extends Activity {
     private boolean deviceOk = false;
     private boolean forceDevice = false;
     private String suPath = null;
+    private IBinder pserver = null;
+    private String pserverErr = null;
     private String versionName = "?";
     private String latestTag = null;
     private String latestApkUrl = null;
@@ -116,12 +120,11 @@ public class MainActivity extends Activity {
 
         root.addView(row(taskBtn("Full run", "all"), taskBtn("Status", "status"), taskBtn("Unlock", "unlock")));
         root.addView(row(taskBtn("Perf", "perf"), taskBtn("env", "env"), taskBtn("Boot module", "module")));
-        root.addView(row(btn("Root check", () -> pool.execute(this::rootCheck)), btn("Copy log", this::copyLog),
-                btn("Clear", this::clearLog)));
-        updateBtn = btn("Update", this::onUpdateClick);
-        root.addView(row(btn("Prepare (no Magisk)", this::prepareBuiltinRoot), btn("Read report", this::readReport), updateBtn));
-        root.addView(row(btn("Import file...", this::importReportPicker), btn("List files", this::listPublicFiles),
+        root.addView(row(btn("Root check", () -> pool.execute(this::rootCheck)), btn("Read report", this::readReport),
                 btn("Copy log", this::copyLog)));
+        updateBtn = btn("Update", this::onUpdateClick);
+        root.addView(row(btn("Prepare (menu)", this::prepareBuiltinRoot), btn("Import file...", this::importReportPicker), updateBtn));
+        root.addView(row(btn("List files", this::listPublicFiles), btn("Clear", this::clearLog)));
 
         if (!deviceOk) {
             root.addView(btn("Force enable on this device", () -> {
@@ -149,7 +152,8 @@ public class MainActivity extends Activity {
 
         append("[app] HexFiber v" + versionName);
         append("[app] device: " + devSummary + (deviceOk ? " -> RP6 ok" : " -> NOT a Retroid Pocket 6 (buttons disabled)"));
-        append("[app] stock RP6, no Magisk, no wipe: tap 'Prepare (no Magisk)' -> pick Downloads/HexFiber.sh in Handheld Settings -> Advanced -> Run script as Root -> then tap Read report");
+        append("[app] stock RP6, no Magisk, no wipe: tap 'Full run' directly (uses built-in PServerBinder root service, like Thor NPU Kit).");
+        append("[app] fallback if PServerBinder is blocked: tap 'Prepare (menu)' -> pick Downloads/HexFiber.sh in Handheld Settings -> Advanced -> Run script as Root -> wait ~10s -> Read report.");
         checkForUpdate(false);
     }
 
@@ -244,6 +248,148 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ---------------- root: built-in PServerBinder (no Magisk) + su fallback ----------------
+
+    private static final int PSERVER_LIMIT = 190;
+
+    private synchronized IBinder getPServer() {
+        if (pserver != null && pserver.isBinderAlive()) return pserver;
+        pserver = null;
+        try {
+            Class<?> sm = Class.forName("android.os.ServiceManager");
+            pserver = (IBinder) sm.getDeclaredMethod("getService", String.class).invoke(null, "PServerBinder");
+            pserverErr = (pserver == null) ? "PServerBinder service not found or not visible" : null;
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            pserverErr = "ServiceManager.getService failed: " + cause;
+        }
+        return pserver;
+    }
+
+    /** Sends one short (<190 char) command to Retroid/AYN's built-in PServerBinder root service. */
+    private String pserverExec(String cmd) throws IOException {
+        if (cmd.indexOf('\n') >= 0) throw new IOException("PServerBinder takes one line only");
+        if (cmd.length() > PSERVER_LIMIT) throw new IOException("PServerBinder cmd too long (" + cmd.length() + " > " + PSERVER_LIMIT + ")");
+        IBinder b = getPServer();
+        if (b == null) throw new IOException(pserverErr != null ? pserverErr : "PServerBinder unavailable");
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeStringArray(new String[]{cmd, "1"});
+            if (!b.transact(0, data, reply, 0)) throw new IOException("PServerBinder transact returned false");
+            byte[] raw = reply.createByteArray();
+            return raw == null ? "" : new String(raw, StandardCharsets.UTF_8).trim();
+        } catch (IOException e) {
+            throw e;
+        } catch (Throwable t) {
+            pserver = null;
+            throw new IOException("PServerBinder error: " + t, t);
+        } finally {
+            data.recycle();
+            reply.recycle();
+        }
+    }
+
+    /** True if PServerBinder responds with uid=0. */
+    private boolean hasPServerRoot() {
+        try {
+            String out = pserverExec("id -u");
+            return out != null && out.trim().startsWith("0");
+        } catch (Exception e) {
+            pserverErr = e.getMessage();
+            return false;
+        }
+    }
+
+    /**
+     * Runs npu-unlock.sh <cmd> via PServerBinder (just like Thor NPU Kit's go.sh):
+     * stages assets in app-private files/hf + a tiny launcher, launches detached with setsid,
+     * and streams the log file live until the ##EXIT <code> marker appears.
+     */
+    private int runViaPServer(String cmd) {
+        try {
+            File hf = new File(getFilesDir(), "hf");
+            stageAssets(hf);
+            openTree(hf);
+            File logFile = new File(getFilesDir(), "report.txt");
+            try (OutputStream os = new FileOutputStream(logFile)) { os.write(new byte[0]); }
+            logFile.setReadable(true, false);
+            logFile.setWritable(true, false);
+
+            String forceEnv = (forceDevice && !deviceOk) ? "HEXFIBER_FORCE=1 " : "";
+            String runner = "#!/system/bin/sh\n"
+                    + "PATH=/system/bin:/system/xbin:/vendor/bin:$PATH\n"
+                    + "export PATH\n"
+                    + "SRC='" + hf.getAbsolutePath() + "'\n"
+                    + "LOG='" + logFile.getAbsolutePath() + "'\n"
+                    + "D=/data/local/tmp/hf\n"
+                    + "mkdir -p \"$D/magisk\" 2>/dev/null || D=\"$SRC\"\n"
+                    + "if [ \"$D\" != \"$SRC\" ]; then\n"
+                    + "  cp -f \"$SRC/npu_unlock\" \"$SRC/npu-unlock.sh\" \"$SRC/hexfiber_npu.ko\" \"$D/\" 2>/dev/null\n"
+                    + "  cp -f \"$SRC\"/magisk/* \"$D/magisk/\" 2>/dev/null\n"
+                    + "  chmod 755 \"$D/npu_unlock\" \"$D/npu-unlock.sh\" 2>/dev/null\n"
+                    + "  chmod 644 \"$D/hexfiber_npu.ko\" 2>/dev/null\n"
+                    + "fi\n"
+                    + "setenforce 0 2>/dev/null\n"
+                    + "{ echo '== HexFiber v" + versionName + " (PServerBinder) ' \"$(date 2>/dev/null)\" ' ==';\n"
+                    + "  echo \"uid=$(id -u 2>&1) selinux=$(getenforce 2>/dev/null) kernel=$(uname -r 2>/dev/null)\";\n"
+                    + "  echo \"soc=$(cat /sys/devices/soc0/machine 2>/dev/null) sku=$(cat /sys/devices/soc0/sku 2>/dev/null) nsp=$(cat /sys/devices/soc0/nsp 2>/dev/null) subset=$(cat /sys/devices/soc0/subset_parts 2>/dev/null)\";\n"
+                    + "  NPU_DIR=\"$D\" " + forceEnv + "sh \"$D/npu-unlock.sh\" " + cmd + ";\n"
+                    + "  rc=$?;\n"
+                    + "  echo \"##EXIT $rc\"; } > \"$LOG\" 2>&1\n"
+                    + "chmod 666 \"$LOG\" 2>/dev/null\n"
+                    + "cp -f \"$LOG\" /storage/emulated/0/Download/HexFiber-report.txt 2>/dev/null\n"
+                    + "cp -f \"$LOG\" /storage/emulated/0/HexFiber-report.txt 2>/dev/null\n";
+            File runSh = new File(hf, "pgo.sh");
+            try (OutputStream os = new FileOutputStream(runSh)) {
+                os.write(runner.getBytes(StandardCharsets.UTF_8));
+            }
+            runSh.setReadable(true, false);
+            runSh.setExecutable(true, false);
+
+            // Single short command (<190 chars) for PServerBinder: launch detached and return at once
+            String launch = "setsid sh '" + runSh.getAbsolutePath() + "' </dev/null >/dev/null 2>&1 & echo OK";
+            append("[app] PServerBinder -> " + launch + " (" + launch.length() + " chars)");
+            String reply = pserverExec(launch);
+            append("[app] PServerBinder reply: " + (reply.isEmpty() ? "(empty)" : reply));
+
+            // Poll report.txt for new lines until ##EXIT <code> or timeout (120s)
+            long start = System.currentTimeMillis();
+            int seen = 0;
+            int exitCode = -1;
+            while (System.currentTimeMillis() - start < 120_000L) {
+                if (logFile.exists() && logFile.length() > seen) {
+                    String all = readCapped(logFile, 200_000);
+                    if (all.length() > seen) {
+                        String chunk = all.substring(seen);
+                        seen = all.length();
+                        for (String line : chunk.split("\n")) {
+                            if (line.startsWith("##EXIT ")) {
+                                exitCode = parseIntSafe(line.substring(7).trim());
+                            } else if (!line.isEmpty()) {
+                                append(line);
+                            }
+                        }
+                        if (exitCode != -1) break;
+                    }
+                }
+                try { Thread.sleep(250); } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            if (exitCode == -1) {
+                append("[app] timed out waiting for ##EXIT (120s); tap Read report to inspect");
+                return -1;
+            }
+            append("[exit " + exitCode + "]");
+            return exitCode;
+        } catch (Exception e) {
+            append("[app] PServerBinder run failed: " + e);
+            return -1;
+        }
+    }
+
     // ---------------- root / Magisk ----------------
 
     private String ensureRoot() {
@@ -284,11 +430,18 @@ public class MainActivity extends Activity {
         return null;
     }
 
-    // Non-root scan of what the app can see, then the real su probe.
+    // Non-root scan of what the app can see, then PServerBinder + su probe.
     private void rootCheck() {
         suPath = null;
+        pserver = null;
         append("[app] == Root check ==");
         append("[app] selinux: " + orQ(sh("getenforce")) + " | app uid: " + orQ(sh("id -u")));
+        try {
+            String psId = pserverExec("id");
+            append("[app] PServerBinder: OK -> " + (psId.isEmpty() ? "(empty reply)" : psId));
+        } catch (Exception e) {
+            append("[app] PServerBinder: unavailable -> " + e.getMessage());
+        }
         append("[app] root manager app: " + (managerNames().isEmpty() ? "none installed/visible" : managerNames()));
         append("[app] su candidates on disk:");
         for (String c : SU_CANDIDATES) {
@@ -415,6 +568,14 @@ public class MainActivity extends Activity {
             return;
         }
         pool.execute(() -> {
+            if (hasPServerRoot()) {
+                append("[app] using built-in PServerBinder root service (no Magisk needed)");
+                runViaPServer(cmd);
+                return;
+            }
+            if (pserverErr != null) {
+                append("[app] PServerBinder not available (" + pserverErr + ") - trying su...");
+            }
             String su = ensureRoot();
             if (su == null) return;
             try {
@@ -526,126 +687,68 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Probe v1.2.0: writes every step straight into all four sinks with shell builtins only (echo + >>),
-     * so the shared copies never depend on /data/local/tmp or on cat/cp being in PATH.
-     * v1.1's probe logged only to /data/local/tmp first and derived the shared copies from it with cat,
-     * so when that one path (or cat) was unavailable the probe left nothing anywhere while tiny still worked.
+     * Menu-safe probe (v1.6.0):
+     * Retroid/AYN's "Run script as Root" menu feeds picked .sh files LINE BY LINE to PServerBinder
+     * (sh -c "<line>"), where each line runs in its own shell and long lines (>~210 chars) are
+     * silently dropped. So this file contains ONE short command (<185 chars) that spawns the real
+     * multi-line probe body in Download/hexfiber/probe-body.sh as one intact script.
      */
     private String buildProbeScript() {
-        return """
-                #!/system/bin/sh
-                # HexFiber v@VER@ probe - each line is appended to every sink separately (builtin echo only).
-                echo "[probe] v@VER@ start arg0=$0 shell=$KSH_VERSION" > /storage/emulated/0/HexFiber-probe.txt
-                echo "[probe] v@VER@ start arg0=$0 shell=$KSH_VERSION" > /storage/emulated/0/Download/HexFiber-probe.txt
-                echo "[probe] v@VER@ start arg0=$0 shell=$KSH_VERSION" > /data/local/tmp/hf-probe.txt
-                echo "[probe] v@VER@ start arg0=$0 shell=$KSH_VERSION" > /data/user/0/gg.superbot.rp6npu/files/report.txt
-                w() {
-                  echo "$1" 2>/dev/null >> /data/user/0/gg.superbot.rp6npu/files/report.txt
-                  echo "$1" 2>/dev/null >> /storage/emulated/0/HexFiber-probe.txt
-                  echo "$1" 2>/dev/null >> /storage/emulated/0/Download/HexFiber-probe.txt
-                  echo "$1" 2>/dev/null >> /data/local/tmp/hf-probe.txt
-                  return 0
-                }
-                w "step1 id=$(/system/bin/id 2>&1)"
-                w "step1 date=$(/system/bin/date 2>&1)"
-                w "step1 kernel=$(/system/bin/uname -r 2>&1) selinux=$(/system/bin/getenforce 2>&1)"
-                w "step1 device=$(/system/bin/getprop ro.product.model 2>&1) board=$(/system/bin/getprop ro.board.platform 2>&1)"
-                w "step1 PATH=$PATH"
-                w "step2 tools: cat=$(command -v cat 2>/dev/null || echo MISSING) cp=$(command -v cp 2>/dev/null || echo MISSING) chmod=$(command -v chmod 2>/dev/null || echo MISSING) chown=$(command -v chown 2>/dev/null || echo MISSING) tee=$(command -v tee 2>/dev/null || echo MISSING)"
-                w "step2 tools2: insmod=$(command -v insmod 2>/dev/null || echo MISSING) setenforce=$(command -v setenforce 2>/dev/null || echo MISSING) base64=$(command -v base64 2>/dev/null || echo MISSING) stat=$(command -v stat 2>/dev/null || echo MISSING) ls=$(command -v ls 2>/dev/null || echo MISSING) dirname=$(command -v dirname 2>/dev/null || echo MISSING)"
-                w "step3 ls payload: $(/system/bin/ls -l /storage/emulated/0/Download/hexfiber 2>&1)"
-                w "step4 setenforce0 rc=$(/system/bin/setenforce 0 2>&1; echo $?) now=$(/system/bin/getenforce 2>&1)"
-                w "step5 append tmp: $(echo t 2>/dev/null >> /data/local/tmp/hf-probe-w.txt && echo ok || echo FAIL)"
-                w "step5 append Download: $(echo t 2>/dev/null >> /storage/emulated/0/Download/HexFiber-probe-w.txt && echo ok || echo FAIL)"
-                w "step5 append root: $(echo t 2>/dev/null >> /storage/emulated/0/HexFiber-probe-w.txt && echo ok || echo FAIL)"
-                w "step5 append appdata: $(echo t 2>/dev/null >> /data/user/0/gg.superbot.rp6npu/files/probe-w.txt && echo ok || echo FAIL)"
-                w "probe done"
-                """.replace("@VER@", versionName);
+        return "#!/system/bin/sh\n"
+                + "# HexFiber v" + versionName + " probe (single-line launcher for Run script as Root)\n"
+                + "setsid sh /storage/emulated/0/Download/hexfiber/probe-body.sh </dev/null >/dev/null 2>&1 &\n";
     }
 
-    /** 4-line fallback probe with NO shebang: rules out a runner that only handles plain scripts. */
-    private String buildTinyProbeScript() {
-        return """
-                # HexFiber v@VER@ tiny probe - no shebang, 4 lines. Try this if HexFiber-probe.sh does nothing.
-                echo "tiny ok $(date 2>/dev/null) uid=$(id -u 2>&1) arg0=$0" > /storage/emulated/0/HexFiber-tiny.txt
-                echo "tiny ok uid=$(id -u 2>&1)" > /storage/emulated/0/Download/HexFiber-tiny.txt
-                echo "tiny ok uid=$(id -u 2>&1)" > /data/local/tmp/hf-tiny.txt
-                sync 2>/dev/null
-                """.replace("@VER@", versionName);
-    }
-
-    /** v1.5: ONE picked file = the whole driver (no run.sh hop, no test -r gate). Every line is
-     *  appended straight to the 5 sinks the v1.2 probe already proved writable (echo + >> builtin only),
-     *  and the payload script is found with "sh -n" (a real open through sh), then run and its log copied
-     *  into the same sinks line by line. */
-    private String buildLauncherScript() {
+    /** Multi-line probe body executed as one intact script by HexFiber-probe.sh. */
+    private String buildProbeBody() {
         return """
                 #!/system/bin/sh
-                # HexFiber v@VER@ driver - pick THIS in Handheld Settings -> Advanced -> Run script as Root.
-                # v1.5: ONE file does the whole run (no run.sh hop). Every line goes to all 5 sinks (echo + >> only).
                 PATH=/system/bin:/system/xbin:/vendor/bin:$PATH
                 export PATH
+                S1=/storage/emulated/0/HexFiber-probe.txt
+                S2=/storage/emulated/0/Download/HexFiber-probe.txt
                 APP=/data/user/0/gg.superbot.rp6npu/files/report.txt
-                S1=/storage/emulated/0/HexFiber-report.txt
-                S2=/storage/emulated/0/Download/HexFiber-report.txt
-                S3=/storage/emulated/0/HexFiber-trace.txt
-                S4=/storage/emulated/0/Download/HexFiber-trace.txt
-                w() { for f in "$APP" "$S1" "$S2" "$S3" "$S4"; do echo "$1" >> "$f" 2>/dev/null; done; }
-                for f in "$APP" "$S1" "$S2" "$S3" "$S4"; do : > "$f" 2>/dev/null; done
-                w "== HexFiber v@VER@ run $(date 2>/dev/null) =="
-                w "uid=$(id -u 2>&1) id=$(id 2>&1) arg0=$0 pwd=$(pwd 2>/dev/null)"
-                w "selinux=$(getenforce 2>/dev/null) kernel=$(uname -r 2>/dev/null)"
-                w "device=$(getprop ro.product.manufacturer 2>/dev/null) $(getprop ro.product.model 2>/dev/null) board=$(getprop ro.board.platform 2>/dev/null)"
-                w "PATH=$PATH"
-                w "tools: sh=$(command -v sh 2>/dev/null) cp=$(command -v cp 2>/dev/null) cat=$(command -v cat 2>/dev/null) tee=$(command -v tee 2>/dev/null) insmod=$(command -v insmod 2>/dev/null) setenforce=$(command -v setenforce 2>/dev/null)"
-                setenforce 0 2>/dev/null
-                w "selinux now=$(getenforce 2>/dev/null)"
-                P=""
-                for c in /storage/emulated/0/Download/hexfiber /storage/emulated/0/hexfiber /storage/emulated/0/Android/data/gg.superbot.rp6npu/files/hf; do
-                  if sh -n "$c/npu-unlock.sh" 2>/dev/null; then P="$c"; w "payload ok: $c"; break; fi
-                  L=$(ls -ld "$c" 2>&1)
-                  w "payload no: $c -> $L"
-                  if [ -d "$c" ]; then chmod -R 777 "$c" 2>/dev/null; fi
-                  if sh -n "$c/npu-unlock.sh" 2>/dev/null; then P="$c"; w "payload ok after chmod: $c"; break; fi
+                TMP=/data/local/tmp/hf-probe.txt
+                for f in "$S1" "$S2" "$APP" "$TMP"; do : > "$f" 2>/dev/null; done
+                w() { for f in "$S1" "$S2" "$APP" "$TMP"; do echo "$1" >> "$f" 2>/dev/null; done; }
+                w "[probe] v@VER@ whole-script start arg0=$0 shell=$KSH_VERSION"
+                w "id=$(id 2>&1)"
+                w "date=$(date 2>&1)"
+                w "kernel=$(uname -r 2>&1) selinux=$(getenforce 2>&1)"
+                w "device=$(getprop ro.product.manufacturer 2>&1) $(getprop ro.product.model 2>&1) board=$(getprop ro.board.platform 2>&1)"
+                w "vendor=$(getprop ro.vendor.build.fingerprint 2>&1)"
+                w "soc=$(cat /sys/devices/soc0/machine 2>/dev/null) sku=$(cat /sys/devices/soc0/sku 2>/dev/null) nsp=$(cat /sys/devices/soc0/nsp 2>/dev/null) subset=$(cat /sys/devices/soc0/subset_parts 2>/dev/null)"
+                w "dt_cdsp=$(tr -d '\0' < /proc/device-tree/soc/remoteproc-cdsp@32300000/status 2>&1)"
+                w "remoteprocs:"
+                for q in /sys/class/remoteproc/remoteproc*; do
+                  [ -d "$q" ] && w "  ${q##*/}: $(cat "$q/name" 2>/dev/null) = $(cat "$q/state" 2>/dev/null) fw=$(cat "$q/firmware" 2>/dev/null)"
                 done
-                if [ -n "$P" ]; then
-                  L=$(ls -l "$P" 2>&1)
-                  w "payload files:"
-                  w "$L"
-                  D=""
-                  for d in /data/local/tmp/hf /data/local/tmp/hf-$$ "$P/.hf-work" /storage/emulated/0/hf-work; do
-                    mkdir -p "$d/magisk" 2>/dev/null || continue
-                    echo x > "$d/.wtest" 2>/dev/null || continue
-                    D="$d"; break
-                  done
-                  [ -n "$D" ] || D="$P"
-                  w "workdir=$D"
-                  cp -f "$P/npu_unlock" "$D/npu_unlock" 2>/dev/null
-                  cp -f "$P/npu-unlock.sh" "$D/npu-unlock.sh" 2>/dev/null
-                  cp -f "$P/hexfiber_npu.ko" "$D/hexfiber_npu.ko" 2>/dev/null
-                  cp -f "$P"/magisk/* "$D/magisk/" 2>/dev/null
-                  chmod 755 "$D/npu_unlock" "$D/npu-unlock.sh" 2>/dev/null
-                  chmod 644 "$D/hexfiber_npu.ko" 2>/dev/null
-                  if [ ! -s "$D/npu-unlock.sh" ]; then D="$P"; w "copy failed -> running from $P"; fi
-                  w "running: NPU_DIR=$D sh $D/npu-unlock.sh all"
-                  LOGX="$D/hf-run.log"
-                  NPU_DIR="$D" HEXFIBER_FORCE=1 sh "$D/npu-unlock.sh" all > "$LOGX" 2>&1
-                  RC=$?
-                  while IFS= read -r ln; do w "$ln"; done < "$LOGX"
-                  w "== npu-unlock.sh exit=$RC =="
-                else
-                  w "NO readable npu-unlock.sh in any candidate folder"
-                  L=$(ls -l /storage/emulated/0/Download 2>&1)
-                  w "ls Download:"
-                  w "$L"
-                  L=$(ls -l /storage/emulated/0 2>&1)
-                  w "ls root:"
-                  w "$L"
-                fi
-                w "== HexFiber done $(date 2>/dev/null) =="
+                w "modules_disabled=$(cat /proc/sys/kernel/modules_disabled 2>&1)"
+                w "payload ls: $(ls -l /storage/emulated/0/Download/hexfiber 2>&1)"
+                w "[probe] done"
                 """.replace("@VER@", versionName);
     }
 
+    /** 2-line minimal sanity test: single short lines (<185 chars), no functions or blocks. */
+    private String buildTinyProbeScript() {
+        return "# HexFiber v" + versionName + " tiny probe (single line)\n"
+                + "echo \"tiny v" + versionName + " ok $(date 2>/dev/null) uid=$(id -u 2>&1) selinux=$(getenforce 2>&1)\" > /storage/emulated/0/HexFiber-tiny.txt\n"
+                + "cp /storage/emulated/0/HexFiber-tiny.txt /storage/emulated/0/Download/HexFiber-tiny.txt 2>/dev/null\n";
+    }
+
+    /**
+     * Menu-safe launcher (v1.6.0):
+     * Handheld Settings -> Run script as Root feeds the picked file LINE BY LINE to PServerBinder
+     * (sh -c "<line>"). Multi-line functions/loops break across separate shells and lines >~210
+     * chars are silently ignored - that is why v1.4/v1.5 stopped at line 1 while tiny worked.
+     * So HexFiber.sh is ONE short line (<185 chars) that spawns Download/hexfiber/run.sh via setsid.
+     */
+    private String buildLauncherScript() {
+        return "#!/system/bin/sh\n"
+                + "# HexFiber v" + versionName + " - pick THIS in Handheld Settings -> Advanced -> Run script as Root\n"
+                + "# (one short line on purpose: the menu sends each line separately to sh -c)\n"
+                + "setsid sh /storage/emulated/0/Download/hexfiber/run.sh /storage/emulated/0/Download/hexfiber </dev/null >/dev/null 2>&1 &\n";
+    }
     /**
      * Builds hexfiber/run.sh (sits next to npu_unlock, npu-unlock.sh, hexfiber_npu.ko, magisk/).
      * No base64 payload here: the script copies the files from its own folder, logs from the first line,
@@ -655,93 +758,69 @@ public class MainActivity extends Activity {
         File internal = new File(getFilesDir(), "report.txt");
         return """
                 #!/system/bin/sh
-                # HexFiber v@VER@ full run (in Download/hexfiber/ next to npu_unlock + npu-unlock.sh).
+                # HexFiber v@VER@ full driver (run as one whole script by HexFiber.sh via setsid).
                 PATH=/system/bin:/system/xbin:/vendor/bin:$PATH
                 export PATH
                 P="$1"
                 [ -n "$P" ] || P=/storage/emulated/0/Download/hexfiber
-                T=/storage/emulated/0/HexFiber-trace.txt
-                echo "[trace] $(date 2>/dev/null) run.sh start P=$P arg0=$0" >> "$T" 2>/dev/null
-                setenforce 0 2>/dev/null; SELBG=$(getenforce 2>/dev/null)
-                D=/data/local/tmp/hf
-                LOG=/data/local/tmp/hf-report.txt
-                REP_INT='@INT@'
-                REP_APP='@APP@'
-                REP_DL='@DL@'
-                REP_DL2='@DL2@'
-                APPUID=$(stat -c %u /data/user/0/gg.superbot.rp6npu 2>/dev/null)
-                SINK=""
-                add_sink() {
-                  t="$1"; [ -n "$t" ] || return 1
-                  case "$SINK" in *"$t"*) return 0;; esac
-                  d=$(dirname "$t"); [ -d "$d" ] || mkdir -p "$d" 2>/dev/null
-                  if ! ( echo >> "$t" ) 2>/dev/null; then
-                    rm -f "$t" 2>/dev/null
-                    ( : > "$t" ) 2>/dev/null || return 1
-                  fi
-                  chmod 666 "$t" 2>/dev/null
-                  [ -n "$APPUID" ] && chown "$APPUID" "$t" 2>/dev/null
-                  SINK="$SINK $t"; return 0
-                }
-                add_sink "$LOG" || { LOG=/storage/emulated/0/HexFiber-report.txt; add_sink "$LOG"; }
-                add_sink "$REP_INT"; add_sink "$REP_APP"; add_sink "$REP_DL"; add_sink "$REP_DL2"
-                [ -n "$SINK" ] || SINK="$LOG"
-                echo "[trace] sinks:$SINK" >> "$T" 2>/dev/null
-                # v1.2: /data/local/tmp may not be writable from the runner domain - pick the first workdir that takes a write
-                W=""
+                if [ ! -f "$P/npu-unlock.sh" ]; then
+                  for c in /storage/emulated/0/Download/hexfiber /storage/emulated/0/hexfiber /storage/emulated/0/Android/data/gg.superbot.rp6npu/files/hf; do
+                    if [ -f "$c/npu-unlock.sh" ]; then P="$c"; break; fi
+                  done
+                fi
+                S1='@DL2@'
+                S2='@DL@'
+                S3='@INT@'
+                S4='@APP@'
+                S5=/data/local/tmp/hf-report.txt
+                T1=/storage/emulated/0/HexFiber-trace.txt
+                T2=/storage/emulated/0/Download/HexFiber-trace.txt
+                for f in "$S1" "$S2" "$S3" "$S4" "$S5" "$T1" "$T2"; do : > "$f" 2>/dev/null; done
+                w() { for f in "$S1" "$S2" "$S3" "$S4" "$S5"; do echo "$1" >> "$f" 2>/dev/null; done; }
+                echo "[trace] v@VER@ run.sh started $(date 2>/dev/null) P=$P uid=$(id -u 2>&1)" >> "$T1" 2>/dev/null
+                echo "[trace] v@VER@ run.sh started $(date 2>/dev/null) P=$P uid=$(id -u 2>&1)" >> "$T2" 2>/dev/null
+                w "== HexFiber v@VER@ root run $(date 2>/dev/null) =="
+                w "uid=$(id -u 2>&1) id=$(id 2>&1) arg0=$0"
+                w "selinux_before=$(getenforce 2>/dev/null) kernel=$(uname -r 2>/dev/null)"
+                setenforce 0 2>/dev/null
+                w "selinux_after=$(getenforce 2>/dev/null)"
+                w "device=$(getprop ro.product.manufacturer 2>/dev/null) $(getprop ro.product.model 2>/dev/null) board=$(getprop ro.board.platform 2>/dev/null)"
+                w "vendor=$(getprop ro.vendor.build.fingerprint 2>/dev/null)"
+                w "soc=$(cat /sys/devices/soc0/machine 2>/dev/null) sku=$(cat /sys/devices/soc0/sku 2>/dev/null) nsp=$(cat /sys/devices/soc0/nsp 2>/dev/null) subset=$(cat /sys/devices/soc0/subset_parts 2>/dev/null)"
+                w "payload_dir=$P"
+                D=""
                 for c in /data/local/tmp/hf /data/local/tmp/hf-$$ "$P/.hf-work" /storage/emulated/0/hf-work; do
                   mkdir -p "$c/magisk" 2>/dev/null || continue
-                  ( echo x 2>/dev/null > "$c/.wtest" ) 2>/dev/null || continue
-                  W="$c"; break
+                  echo x > "$c/.wtest" 2>/dev/null || continue
+                  D="$c"; break
                 done
-                [ -n "$W" ] || W="$P"
-                D="$W"
-                mkdir -p "$D/magisk" 2>/dev/null
-                publish() {
-                  [ -s "$LOG" ] || return 0
-                  for t in "$REP_INT" "$REP_APP" "$REP_DL" "$REP_DL2"; do
-                    [ "$t" != "$LOG" ] || continue
-                    d=$(dirname "$t"); [ -d "$d" ] || mkdir -p "$d" 2>/dev/null
-                    if ! cat "$LOG" > "$t" 2>/dev/null; then rm -f "$t" 2>/dev/null; cat "$LOG" > "$t" 2>/dev/null || continue; fi
-                    chmod 666 "$t" 2>/dev/null; [ -n "$APPUID" ] && chown "$APPUID" "$t" 2>/dev/null
-                  done
-                }
-                run_all() {
-                  echo "== HexFiber v@VER@ root run =="
-                  echo "[hf] date=$(date 2>/dev/null) uid=$(id -u 2>&1) id=$(id 2>&1)"
-                  echo "[hf] selinux=$SELBG (before setenforce 0) kernel=$(uname -r 2>/dev/null) arg0=$0"
-                  echo "[hf] sinks:$SINK"
-                  echo "[hf] device=$(getprop ro.product.manufacturer 2>/dev/null) $(getprop ro.product.model 2>/dev/null) board=$(getprop ro.board.platform 2>/dev/null)"
-                  echo "[hf] PATH=$PATH"
-                  echo "[hf] tools: base64=$(command -v base64 2>/dev/null || echo MISSING) toybox=$(command -v toybox 2>/dev/null || echo MISSING) tee=$(command -v tee 2>/dev/null || echo MISSING) insmod=$(command -v insmod 2>/dev/null || echo MISSING) setenforce=$(command -v setenforce 2>/dev/null || echo MISSING) cp=$(command -v cp 2>/dev/null || echo MISSING)"
-                  echo "[hf] payload dir P=$P"
-                  ls -l "$P" 2>&1
-                  cp -f "$P/npu_unlock" "$D/npu_unlock" 2>&1
-                  cp -f "$P/npu-unlock.sh" "$D/npu-unlock.sh" 2>&1
-                  cp -f "$P/hexfiber_npu.ko" "$D/hexfiber_npu.ko" 2>&1
-                  cp -f "$P"/magisk/* "$D/magisk/" 2>&1
-                  if [ -s "$D/npu_unlock" ] && [ -s "$D/npu-unlock.sh" ]; then
-                    echo "[hf] payload copied to $D"
-                  else
-                    echo "[hf] copy failed, running straight from $P"
-                    D="$P"
-                  fi
-                  chmod 755 "$D/npu_unlock" "$D/npu-unlock.sh" 2>&1
-                  chmod 644 "$D/hexfiber_npu.ko" "$D"/magisk/* 2>/dev/null
-                  echo "[hf] running npu-unlock.sh all"
-                  NPU_DIR="$D" sh "$D/npu-unlock.sh" all
-                  echo "[hexfiber] script exit $?"
-                }
-                if command -v tee >/dev/null 2>&1; then
-                  run_all 2>&1 | tee $SINK 2>/dev/null
-                else
-                  run_all 2>&1 >> "$LOG" 2>/dev/null || run_all 2>&1
+                [ -n "$D" ] || D="$P"
+                w "workdir=$D"
+                cp -f "$P/npu_unlock" "$D/npu_unlock" 2>/dev/null
+                cp -f "$P/npu-unlock.sh" "$D/npu-unlock.sh" 2>/dev/null
+                cp -f "$P/hexfiber_npu.ko" "$D/hexfiber_npu.ko" 2>/dev/null
+                cp -f "$P"/magisk/* "$D/magisk/" 2>/dev/null
+                chmod 755 "$D/npu_unlock" "$D/npu-unlock.sh" 2>/dev/null
+                chmod 644 "$D/hexfiber_npu.ko" "$D"/magisk/* 2>/dev/null
+                if [ ! -s "$D/npu-unlock.sh" ]; then
+                  D="$P"
+                  w "copy failed -> running from $P"
                 fi
-                publish
-                sync 2>/dev/null || true
-                for t in "$LOG" "$REP_INT" "$REP_APP" "$REP_DL" "$REP_DL2"; do [ -s "$t" ] && echo "[hf] saved: $t ($(wc -c < "$t" 2>/dev/null | tr -d ' ') bytes)"; done
-                echo "[trace] run.sh done $(date 2>/dev/null)" >> "$T" 2>/dev/null
-                echo "[hexfiber] done"
+                LOGX="$D/hf-run.log"
+                w "running: NPU_DIR=$D sh $D/npu-unlock.sh all"
+                NPU_DIR="$D" HEXFIBER_FORCE=1 sh "$D/npu-unlock.sh" all > "$LOGX" 2>&1
+                RC=$?
+                while IFS= read -r ln; do w "$ln"; done < "$LOGX"
+                w "== npu-unlock.sh exit=$RC =="
+                w "== HexFiber done $(date 2>/dev/null) =="
+                APPUID=$(stat -c %u /data/user/0/gg.superbot.rp6npu 2>/dev/null)
+                for f in "$S1" "$S2" "$S3" "$S4"; do
+                  chmod 666 "$f" 2>/dev/null
+                  [ -n "$APPUID" ] && chown "$APPUID" "$f" 2>/dev/null
+                done
+                sync 2>/dev/null
+                echo "[trace] v@VER@ run.sh finished rc=$RC $(date 2>/dev/null)" >> "$T1" 2>/dev/null
+                echo "[trace] v@VER@ run.sh finished rc=$RC $(date 2>/dev/null)" >> "$T2" 2>/dev/null
                 """
                 .replace("@VER@", versionName)
                 .replace("@INT@", internal.getAbsolutePath())
@@ -749,7 +828,6 @@ public class MainActivity extends Activity {
                 .replace("@DL@", PICKER_REPORT)
                 .replace("@DL2@", PICKER_REPORT2);
     }
-
     /** Writes a script where the system file picker can browse it (public Download, then storage root). */
     private List<File> writePickerScript(String script, String... paths) {
         List<File> saved = new ArrayList<>();
@@ -800,6 +878,9 @@ public class MainActivity extends Activity {
                         try (OutputStream os = new FileOutputStream(new File(d, "run.sh"))) {
                             os.write(runScript.getBytes(StandardCharsets.UTF_8));
                         }
+                        try (OutputStream os = new FileOutputStream(new File(d, "probe-body.sh"))) {
+                            os.write(buildProbeBody().getBytes(StandardCharsets.UTF_8));
+                        }
                         openTree(d);
                         append("[app] payload perms opened: " + d + " (run.sh canRead=" + new File(d, "run.sh").canRead() + ")");
                         dirs.add(d);
@@ -838,7 +919,7 @@ public class MainActivity extends Activity {
                 for (File d : dirs) {
                     append("[app] payload folder: " + d.getAbsolutePath() + " -> " + shortList(d));
                 }
-                append("[app] v1.5.0: HexFiber.sh is now the whole driver (no run.sh hop): it finds the payload with 'sh -n', runs npu-unlock.sh all, and copies the log into all 5 report files line by line; Read report shows every copy");
+                append("[app] v1.6.0: HexFiber.sh & HexFiber-probe.sh are single-line (<185 char) menu-safe launchers that spawn Download/hexfiber/run.sh via setsid (wait 5-15s after picking, then tap Read report).");
             } catch (Exception e) {
                 append("[app] prepare failed: " + e);
             }
@@ -1283,3 +1364,4 @@ public class MainActivity extends Activity {
         return sb.toString();
     }
 }
+

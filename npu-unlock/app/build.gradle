@@ -1,35 +1,35 @@
-1	plugins { id 'com.android.application' }
-2	
-3	def keystore = rootProject.file('signing/hexfiber.jks')
-4	
-5	android {
-6	    namespace 'gg.superbot.rp6npu'
-7	    compileSdk 34
-8	    defaultConfig {
-9	        applicationId 'gg.superbot.rp6npu'
-10	        minSdk 26
-11	        targetSdk 34
-12	        versionCode 15
-13	        versionName '1.5.0'
-14	    }
-15	    signingConfigs {
-16	        if (keystore.exists()) {
-17	            stable {
-18	                storeFile keystore
-19	                storePassword 'hexfiber'
-20	                keyAlias 'hexfiber'
-21	                keyPassword 'hexfiber'
-22	            }
-23	        }
-24	    }
-25	    buildTypes {
-26	        debug {
-27	            if (keystore.exists()) signingConfig signingConfigs.stable
-28	        }
-29	        release { minifyEnabled false }
-30	    }
-31	    compileOptions {
-32	        sourceCompatibility JavaVersion.VERSION_17
-33	        targetCompatibility JavaVersion.VERSION_17
-34	    }
-35	}
+plugins { id 'com.android.application' }
+
+def keystore = rootProject.file('signing/hexfiber.jks')
+
+android {
+    namespace 'gg.superbot.rp6npu'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'gg.superbot.rp6npu'
+        minSdk 26
+        targetSdk 34
+        versionCode 16
+        versionName '1.6.0'
+    }
+    signingConfigs {
+        if (keystore.exists()) {
+            stable {
+                storeFile keystore
+                storePassword 'hexfiber'
+                keyAlias 'hexfiber'
+                keyPassword 'hexfiber'
+            }
+        }
+    }
+    buildTypes {
+        debug {
+            if (keystore.exists()) signingConfig signingConfigs.stable
+        }
+        release { minifyEnabled false }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

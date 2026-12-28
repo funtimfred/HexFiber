@@ -118,19 +118,51 @@ start_cdsp() {
 
 # Thor-style runtime activation: flip the DT status word in RAM with a tiny kernel module, then start
 # the DSP. Nothing is flashed; a reboot clears it.
+kcrc() {
+  local sym="$1" m k w
+  for m in $(grep -l -a "$sym" /vendor_dlkm/lib/modules/*.ko /vendor/lib/modules/*.ko 2>/dev/null); do
+    for k in $(grep -a -b -o "$sym" "$m" 2>/dev/null | cut -d: -f1); do
+      [ "$k" -ge 8 ] 2>/dev/null || continue
+      w=$(od -A n -t x4 -j $((k - 8)) -N 8 "$m" 2>/dev/null | tr -s ' ' | sed 's/^ //')
+      [ "${w#* }" = 00000000 ] && [ "${w%% *}" != 00000000 ] || continue
+      [ "$(od -A n -t x1 -j $((k + ${#sym})) -N 1 "$m" 2>/dev/null | tr -d ' ')" = 00 ] || continue
+      echo "${w%% *}"; return 0
+    done
+  done
+}
+
 step_activate() {
   say "== activate (cDSP on in RAM; no flashing, clears on reboot)"
   soft_permissive >/dev/null 2>&1 || true
-  local q st ko dump prev i msg
+  local q st ko dump prev i msg up md e sym want got compat
   q=$(cdsp_node)
   if [ -n "$q" ]; then say "  already registered: ${q##*/}"; start_cdsp; return $?; fi
   st=$(tr -d '\0' < /proc/device-tree/soc/remoteproc-cdsp@32300000/status 2>/dev/null)
-  say "  /proc/device-tree/soc/remoteproc-cdsp@32300000 status = ${st:-<missing>}"
+  compat=$(tr '\0' ' ' < /proc/device-tree/soc/remoteproc-cdsp@32300000/compatible 2>/dev/null)
+  say "  /proc/device-tree/soc/remoteproc-cdsp@32300000 status=${st:-<missing>} compat=${compat:-<missing>}"
   case "$st" in
     no) ;;
     ok|okay) warn "DT node is already enabled but no 32300000.* remoteproc exists - unexpected firmware"; return 1 ;;
     *) warn "no remoteproc-cdsp node found - is this stock RP6 firmware?"; return 1 ;;
   esac
+  md=$(cat /proc/sys/kernel/modules_disabled 2>/dev/null)
+  say "  modules_disabled=${md:-?}"
+  [ "$md" = "1" ] && { warn "kernel has modules_disabled=1; cannot insmod"; return 1; }
+  say "  checking vendor module symbol CRCs vs hexfiber_npu.ko:"
+  for e in module_layout:0222dd63 _printk:92997ed8 of_find_node_opts_by_path:160c9308 of_find_property:ba82ac8f of_platform_device_create:9b0800fe; do
+    sym="${e%%:*}"; want="${e#*:}"; got=$(kcrc "$sym")
+    say "    $sym: kernel=${got:-?} module=$want"
+  done
+  # Boot-race guard (same reason as Thor NPU Kit): wait for Android's one-shot boot_cdsp writer (~61s)
+  if pgrep -f '[b]oot_cdsp/boot' >/dev/null 2>&1; then
+    say "  waiting for vendor boot_cdsp writer to finish..."
+    i=0; while pgrep -f '[b]oot_cdsp/boot' >/dev/null 2>&1 && [ $i -lt 70 ]; do sleep 1; i=$((i + 1)); done
+  fi
+  up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+  if [ -n "$up" ] && [ "$up" -lt 70 ] 2>/dev/null; then
+    say "  uptime=${up}s (<70s) - waiting $((70 - up))s so vendor boot_cdsp init does not race"
+    sleep $((70 - up))
+  fi
   ko="$DIR/hexfiber_npu.ko"
   [ -f "$ko" ] || { warn "missing $ko (payload incomplete - re-run Prepare in the app)"; return 1; }
   dump=/sys/module/qcom_dload_mode/parameters/download_mode
@@ -142,8 +174,9 @@ step_activate() {
   say "  insmod $ko"
   if ! msg=$(insmod "$ko" 2>&1); then
     warn "module load failed: $msg"
+    dmesg 2>/dev/null | grep -iE 'hexfiber_npu|module|version|disagrees|vermagic' | tail -n 6 | sed 's/^/    /'
     case "$prev" in 1|Y) echo "$prev" > "$dump" 2>/dev/null ;; esac
-    say "    -> if it says 'version magic' or 'disagrees about version of symbol', this kernel's KMI differs from android13-8; paste this log"
+    say "    -> paste the symbol CRC table above and I will rebuild hexfiber_npu.ko with your RP6's exact CRCs"
     return 1
   fi
   i=0
@@ -157,7 +190,6 @@ step_activate() {
   say "  created: $(cat "$q/name" 2>/dev/null)"
   start_cdsp
 }
-
 # Turn the newest avc denials into magiskpolicy rules and apply them live (Magisk only).
 apply_avc_rules() {
   MP=$(command -v magiskpolicy 2>/dev/null || true)
@@ -277,4 +309,5 @@ case "$CMD" in
   all)      step_env; step_nodes; step_libs; step_activate; step_unlock; step_perf; step_status ;;
   *)        echo "usage: sh $0 [all|env|nodes|libs|activate|unlock|perf|status|module]"; exit 2 ;;
 esac
+
 
