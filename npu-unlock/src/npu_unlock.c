@@ -165,4 +165,83 @@ static int cmd_probe(void) {
     for (uint32_t d = 0; d <= 4; d++) {
         uint32_t sup = 0;
         int r = query_attr(d, ATTR_DOMAIN_SUPPORT, &sup);
-        printf("domain %u          
+        printf("domain %u          : DOMAIN_SUPPORT -> %s%s\n", d, ret_str(r, b, sizeof b),
+               (r == 0 && sup) ? " [UP]" : "");
+        if (r == 0 && sup) print_caps(d);
+    }
+    return 0;
+}
+
+static int cmd_status(void) {
+    struct process_type_req pt = { CDSP_DOMAIN_ID, -1 };
+    char b[64];
+    int r = p_session_control(S_REQ_REMOTE_PROCESS_TYPE, &pt, sizeof pt);
+    printf("cDSP (domain %d) current PD : %s", CDSP_DOMAIN_ID, ret_str(r, b, sizeof b));
+    if (r == 0) printf(" -> %s", pt.process_type == 0 ? "SIGNED" : pt.process_type == 1 ? "UNSIGNED" : "?");
+    printf("\n");
+    uint32_t up = 0, arch = 0, vtcm_p = 0, vtcm_c = 0;
+    query_attr(CDSP_DOMAIN_ID, ATTR_UNSIGNED_PD_SUPPORT, &up);
+    query_attr(CDSP_DOMAIN_ID, ATTR_ARCH_VER, &arch);
+    query_attr(CDSP_DOMAIN_ID, ATTR_VTCM_PAGE, &vtcm_p);
+    query_attr(CDSP_DOMAIN_ID, ATTR_VTCM_COUNT, &vtcm_c);
+    printf("unsigned PD supported       : %s\n", up ? "yes" : "no");
+    printf("arch_ver                    : %u (expect 73 on SM8550)\n", arch);
+    printf("vtcm                        : %u x %u = %u bytes\n", vtcm_p, vtcm_c, vtcm_p * vtcm_c);
+    return 0;
+}
+
+/* The actual "unlock": flip the cDSP into allowing unsigned modules (custom skels / QNN HTP). */
+static int cmd_unlock(void) {
+    struct unsigned_module_req req = { CDSP_DOMAIN_ID, 1 };
+    struct timespec t0, t1;
+    char b[64];
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int r = p_session_control(S_REQ_CONTROL_UNSIGNED_MODULE, &req, sizeof req);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long us = (t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_nsec - t0.tv_nsec) / 1000L;
+    printf("unsigned_module(domain=%d, enable=1) -> %s  [%ld us]\n",
+           CDSP_DOMAIN_ID, ret_str(r, b, sizeof b), us);
+    if (r != 0) return 1;
+    cmd_status();
+    return 0;
+}
+
+static int cmd_open(const char *uri) {
+    uint64_t h = 0;
+    char b[64];
+    int r = p_handle64_open(uri, &h);
+    printf("remote_handle64_open(\"%s\") -> %s handle=0x%llx\n", uri,
+           ret_str(r, b, sizeof b), (unsigned long long)h);
+    if (r == 0 && p_handle64_close) p_handle64_close(h);
+    return r == 0 ? 0 : 1;
+}
+
+static int cmd_dev(void) {
+    glob_t g; memset(&g, 0, sizeof g);
+    if (glob("/dev/fastrpc*", 0, NULL, &g) == 0) {
+        for (size_t i = 0; i < g.gl_pathc; i++) {
+            int fd = open(g.gl_pathv[i], O_RDWR | O_CLOEXEC);
+            printf("%-32s open(O_RDWR) -> %s\n", g.gl_pathv[i], fd >= 0 ? "ok" : strerror(errno));
+            if (fd >= 0) close(fd);
+        }
+        globfree(&g);
+        return 0;
+    }
+    printf("no /dev/fastrpc* nodes\n");
+    return 1;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: %s <probe|status|unlock|open <uri>|dev>\n", argv[0]);
+        return 2;
+    }
+    if (!strcmp(argv[1], "dev")) return cmd_dev();
+    if (load_lib() != 0) return 3;
+    if (!strcmp(argv[1], "probe"))  return cmd_probe();
+    if (!strcmp(argv[1], "status")) return cmd_status();
+    if (!strcmp(argv[1], "unlock")) return cmd_unlock();
+    if (!strcmp(argv[1], "open") && argc > 2) return cmd_open(argv[2]);
+    fprintf(stderr, "unknown command: %s\n", argv[1]);
+    return 2;
+}
