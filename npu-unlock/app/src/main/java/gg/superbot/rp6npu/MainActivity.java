@@ -118,6 +118,8 @@ public class MainActivity extends Activity {
                 btn("Clear", this::clearLog)));
         updateBtn = btn("Update", this::onUpdateClick);
         root.addView(row(btn("Prepare (no Magisk)", this::prepareBuiltinRoot), btn("Read report", this::readReport), updateBtn));
+        root.addView(row(btn("Import file...", this::importReportPicker), btn("List files", this::listPublicFiles),
+                btn("Copy log", this::copyLog)));
 
         if (!deviceOk) {
             root.addView(btn("Force enable on this device", () -> {
@@ -464,8 +466,10 @@ public class MainActivity extends Activity {
     }
 
     private static final String PICKER_SCRIPT = "/storage/emulated/0/Download/HexFiber.sh";
+    private static final String PICKER_SCRIPT2 = "/storage/emulated/0/HexFiber.sh";
     private static final String PICKER_REPORT = "/storage/emulated/0/Download/HexFiber-report.txt";
     private static final String PICKER_REPORT2 = "/storage/emulated/0/HexFiber-report.txt";
+    private static final int REQ_IMPORT = 4401;
 
     private static byte[] readAll(InputStream in) throws IOException {
         java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
@@ -530,7 +534,7 @@ public class MainActivity extends Activity {
         sb.append("  for t in \"$REP_INT\" \"$REP_APP\" \"$REP_DL\" \"$REP_DL2\"; do\n");
         sb.append("    [ \"$t\" != \"$LOG\" ] || continue\n");
         sb.append("    [ -d \"$(dirname \"$t\")\" ] || mkdir -p \"$(dirname \"$t\")\" 2>/dev/null\n");
-        sb.append("    if cat \"$LOG\" > \"$t\" 2>/dev/null; then chmod 644 \"$t\" 2>/dev/null; chmod 666 \"$t\" 2>/dev/null; fi\n");
+        sb.append("    if cat \"$LOG\" > \"$t\" 2>/dev/null; then chmod 644 \"$t\" 2>/dev/null; chmod 666 \"$t\" 2>/dev/null; chown $(stat -c %u /data/user/0/gg.superbot.rp6npu 2>/dev/null) \"$t\" 2>/dev/null; fi\n");
         sb.append("  done\n");
         sb.append("}\n");
         sb.append("{\n");
@@ -551,8 +555,10 @@ public class MainActivity extends Activity {
         sb.append("  echo \"[hf] running npu-unlock.sh all\"\n");
         sb.append("  sh \"$D/npu-unlock.sh\" all\n");
         sb.append("  echo \"[hexfiber] script exit $?\"\n");
-        sb.append("} 2>&1 | tee \"$LOG\"\n");
+        sb.append("TEE=\"$LOG\"; [ \"$REP_DL\" != \"$LOG\" ] && TEE=\"$TEE $REP_DL\"; [ \"$REP_DL2\" != \"$LOG\" ] && [ \"$REP_DL2\" != \"$REP_DL\" ] && TEE=\"$TEE $REP_DL2\"\n");
+        sb.append("} 2>&1 | tee $TEE 2>/dev/null\n");
         sb.append("publish\n");
+        sb.append("sync 2>/dev/null || true\n");
         sb.append("for t in \"$LOG\" \"$REP_INT\" \"$REP_APP\" \"$REP_DL\" \"$REP_DL2\"; do [ -s \"$t\" ] && echo \"[hf] saved: $t ($(wc -c < \"$t\" | tr -d ' ') bytes)\"; done\n");
         sb.append("echo \"[hexfiber] done\"\n");
         return sb.toString();
@@ -562,7 +568,7 @@ public class MainActivity extends Activity {
     private List<File> writePickerScript(String script) {
         List<File> saved = new ArrayList<>();
         byte[] data = script.getBytes(StandardCharsets.UTF_8);
-        for (String p : new String[]{PICKER_SCRIPT, "/storage/emulated/0/HexFiber.sh"}) {
+        for (String p : new String[]{PICKER_SCRIPT, PICKER_SCRIPT2}) {
             try {
                 File f = new File(p);
                 File par = f.getParentFile();
@@ -586,6 +592,8 @@ public class MainActivity extends Activity {
                 File ext = getExternalFilesDir(null);
                 File hf = hfDir();
                 stageAssets(hf);
+                cleanupStaleFiles();
+                seedReportFiles();
                 File report = new File(ext, "report.txt");
                 String script = buildRootScript(report);
                 List<File> saved = writePickerScript(script);
@@ -606,11 +614,117 @@ public class MainActivity extends Activity {
                     append("[app] (file picker: Downloads -> HexFiber.sh; the path is copied to clipboard)");
                 }
                 append("[app] it needs no other file or paste: it stages the payload under /data/local/tmp/hf and runs the full unlock");
-                append("[app] when it finishes, come back and tap 'Read report'");
+                append("[app] when it finishes, come back and tap 'Read report' (if that still says no report, tap 'Import file...' and pick HexFiber-report.txt)");
             } catch (Exception e) {
                 append("[app] prepare failed: " + e);
             }
         });
+    }
+
+    /** Removes older HexFiber .sh/.txt copies at storage root + Download so only the two current files stay. */
+    private void cleanupStaleFiles() {
+        String[] keep = {PICKER_SCRIPT, PICKER_SCRIPT2, PICKER_REPORT, PICKER_REPORT2};
+        for (String d : new String[]{"/storage/emulated/0", "/storage/emulated/0/Download"}) {
+            File[] fs = new File(d).listFiles();
+            if (fs == null) continue;
+            for (File f : fs) {
+                if (f.isDirectory()) continue;
+                String n = f.getName().toLowerCase(Locale.US);
+                if (!((n.endsWith(".sh") || n.endsWith(".txt")) && n.startsWith("hexfiber"))) continue;
+                boolean isKeep = false;
+                for (String k : keep) if (new File(k).equals(f)) isKeep = true;
+                if (isKeep) continue;
+                if (f.delete()) append("[app] removed stale " + f.getAbsolutePath());
+                else append("[app] stale file not deletable (delete it in the file manager): " + f.getAbsolutePath());
+            }
+        }
+    }
+
+    /** Creates empty app-owned report files first, so root can fill them and the app can still read them by path. */
+    private void seedReportFiles() {
+        for (String p : new String[]{PICKER_REPORT, PICKER_REPORT2}) {
+            try {
+                File f = new File(p);
+                File par = f.getParentFile();
+                if (par != null && !par.exists()) par.mkdirs();
+                if (!f.exists()) {
+                    try (OutputStream os = new FileOutputStream(f)) { os.write(new byte[0]); }
+                    append("[app] report slot created: " + p);
+                } else if (f.length() > 0) {
+                    append("[app] existing report kept: " + p + " (" + f.length() + " bytes)");
+                }
+                f.setReadable(true, false);
+                f.setWritable(true, false);
+            } catch (Exception e) {
+                append("[app] could not create report slot " + p + ": " + e + " (delete the old copy in a file manager, then tap Prepare again)");
+            }
+        }
+    }
+
+    /** Opens the system file picker so any .txt in shared storage (HexFiber-report.txt, iport_log.txt...) can be read. */
+    private void importReportPicker() {
+        try {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("*/*");
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivityForResult(i, REQ_IMPORT);
+            append("[app] pick the file to show (HexFiber-report.txt in Download, or one at the storage root)");
+        } catch (Exception e) {
+            append("[app] no system file picker: " + e + " - a file manager can open/send the text instead");
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_IMPORT) return;
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+            append("[app] import cancelled");
+            return;
+        }
+        final Uri uri = data.getData();
+        pool.execute(() -> {
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                String text = readStream(in);
+                append("[app] == imported " + uri + " (" + text.length() + " chars) ==");
+                append(text.trim().isEmpty() ? "(empty file)" : text.trim());
+            } catch (Exception e) {
+                append("[app] import failed: " + e);
+            }
+        });
+    }
+
+    /** Prints the report/log/script files this app can actually see in shared storage and their sizes. */
+    private void listPublicFiles() {
+        append("[app] == files HexFiber can see in shared storage ==");
+        append(scanPublicDirs().trim());
+        append("[app] (tap 'Import file...' to read any file the file manager shows, even if it is not listed here)");
+    }
+
+    private String scanPublicDirs() {
+        StringBuilder sb = new StringBuilder();
+        java.text.SimpleDateFormat fmt = new java.text.SimpleDateFormat("MM-dd HH:mm", Locale.US);
+        for (String d : new String[]{"/storage/emulated/0", "/storage/emulated/0/Download"}) {
+            File[] fs = new File(d).listFiles();
+            if (fs == null) {
+                sb.append("[app] ").append(d).append(": not listable by the app\n");
+                continue;
+            }
+            int shown = 0;
+            StringBuilder inner = new StringBuilder();
+            for (File f : fs) {
+                if (f.isDirectory()) continue;
+                String n = f.getName().toLowerCase(Locale.US);
+                if (!(n.endsWith(".sh") || n.endsWith(".txt"))) continue;
+                inner.append("[app]   ").append(f.getName()).append("  ").append(f.length()).append(" bytes  readable=")
+                        .append(f.canRead()).append("  modified=")
+                        .append(f.lastModified() > 0 ? fmt.format(new java.util.Date(f.lastModified())) : "?").append('\n');
+                shown++;
+            }
+            sb.append("[app] ").append(d).append(": ").append(fs.length).append(" entries, ").append(shown).append(" .sh/.txt file(s):\n").append(inner);
+        }
+        return sb.toString();
     }
 
     /** Shows the newest report the root run wrote: app internal/external dir, Download, or storage root. */
@@ -638,14 +752,13 @@ public class MainActivity extends Activity {
             if (best == null) {
                 append("[app] no report yet - looked in:");
                 append(diag.toString().trim());
-                append("[app] if the Handheld Settings runner showed its own output or an error, screenshot or copy that too");
-                append("[app] otherwise: tap 'Prepare (no Magisk)' again and re-run the new HexFiber.sh - it logs from its first line");
+                append("[app] (gg.superbot.rp6npu is HexFiber's own install id - kept from v0.1 so updates install in place)");
+                append(scanPublicDirs().trim());
+                append("[app] tap 'Import file...' and pick HexFiber-report.txt (Download or storage root) to read it wherever it landed");
+                append("[app] if the Handheld Settings runner showed its own output or an error, import iport_log.txt or screenshot it");
                 return;
             }
-            String t;
-            try (InputStream in = new java.io.FileInputStream(best)) {
-                t = readStream(in);
-            }
+            String t = readStream(new java.io.FileInputStream(best));
             append("[app] == last run report (" + best.length() + " bytes, " + best.getAbsolutePath() + ") ==");
             append(t.trim());
         } catch (Exception e) {
@@ -837,3 +950,5 @@ public class MainActivity extends Activity {
         return sb.toString();
     }
 }
+
+
