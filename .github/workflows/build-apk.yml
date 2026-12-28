@@ -45,7 +45,7 @@ jobs:
             if [ "${{ github.event_name }}" = "push" ]; then
               git config user.name "github-actions[bot]"
               git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-              git add signing/hexfiber.jks
+              git add -f signing/hexfiber.jks
               git commit -m "Add stable signing key for HexFiber builds [skip ci]"
               git push
             fi
