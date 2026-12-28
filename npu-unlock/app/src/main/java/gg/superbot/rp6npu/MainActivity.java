@@ -149,7 +149,7 @@ public class MainActivity extends Activity {
 
         append("[app] HexFiber v" + versionName);
         append("[app] device: " + devSummary + (deviceOk ? " -> RP6 ok" : " -> NOT a Retroid Pocket 6 (buttons disabled)"));
-        append("[app] stock RP6, no Magisk, no wipe: tap 'Prepare (no Magisk)' -> it saves Downloads/HexFiber.sh; pick that file in Handheld Settings -> Advanced -> Run script as Root");
+        append("[app] stock RP6, no Magisk, no wipe: tap 'Prepare (no Magisk)' -> pick Downloads/HexFiber.sh in Handheld Settings -> Advanced -> Run script as Root -> then tap Read report");
         checkForUpdate(false);
     }
 
@@ -574,51 +574,75 @@ public class MainActivity extends Activity {
                 """.replace("@VER@", versionName);
     }
 
-    /** Small launcher: Handheld Settings picks this; it hands over to hexfiber/run.sh next to the payload.
-     *  v1.4: tries every candidate folder, chmod -R 777 if the runner cannot read it, logs what it sees. */
+    /** v1.5: ONE picked file = the whole driver (no run.sh hop, no test -r gate). Every line is
+     *  appended straight to the 5 sinks the v1.2 probe already proved writable (echo + >> builtin only),
+     *  and the payload script is found with "sh -n" (a real open through sh), then run and its log copied
+     *  into the same sinks line by line. */
     private String buildLauncherScript() {
         return """
                 #!/system/bin/sh
-                # HexFiber v@VER@ launcher - pick this in Handheld Settings -> Advanced -> Run script as Root.
-                # Payload lives in Download/hexfiber/ (also copied to /storage/emulated/0/hexfiber/).
+                # HexFiber v@VER@ driver - pick THIS in Handheld Settings -> Advanced -> Run script as Root.
+                # v1.5: ONE file does the whole run (no run.sh hop). Every line goes to all 5 sinks (echo + >> only).
                 PATH=/system/bin:/system/xbin:/vendor/bin:$PATH
                 export PATH
-                TR=/storage/emulated/0/HexFiber-trace.txt
-                TR2=/data/local/tmp/hf-trace.txt
-                RP=/storage/emulated/0/HexFiber-report.txt
-                RP2=/storage/emulated/0/Download/HexFiber-report.txt
-                ap() { for f in "$TR" "$TR2" "$RP" "$RP2"; do echo "$1" >> "$f" 2>/dev/null; done; }
-                echo "[trace] $(date 2>/dev/null) launcher v@VER@ start arg0=$0" >> "$TR" 2>/dev/null
-                echo "[trace] $(date 2>/dev/null) launcher v@VER@ start arg0=$0" >> "$TR2" 2>/dev/null
-                ap "== HexFiber launcher v@VER@ =="
-                ap "uid=$(id -u 2>&1) pwd=$(pwd 2>/dev/null) arg0=$0"
-                FOUND=""
-                for P in /storage/emulated/0/Download/hexfiber /storage/emulated/0/hexfiber /storage/emulated/0/Android/data/gg.superbot.rp6npu/files/hf; do
-                  [ -n "$FOUND" ] && break
-                  ap "candidate $P"
-                  ap "  stat: $(ls -ld "$P" 2>&1)"
-                  if [ -r "$P/run.sh" ]; then FOUND="$P"; ap "  run.sh readable"; break; fi
-                  if [ -d "$P" ]; then
-                    ap "  dir exists but run.sh not readable -> chmod -R 777"
-                    ap "  $(chmod -R 777 "$P" 2>&1)"
-                    ap "  after chmod: $(ls -l "$P" 2>&1)"
-                    if [ -r "$P/run.sh" ]; then FOUND="$P"; ap "  run.sh readable after chmod"; break; fi
-                  else
-                    ap "  folder missing"
-                  fi
+                APP=/data/user/0/gg.superbot.rp6npu/files/report.txt
+                S1=/storage/emulated/0/HexFiber-report.txt
+                S2=/storage/emulated/0/Download/HexFiber-report.txt
+                S3=/storage/emulated/0/HexFiber-trace.txt
+                S4=/storage/emulated/0/Download/HexFiber-trace.txt
+                w() { for f in "$APP" "$S1" "$S2" "$S3" "$S4"; do echo "$1" >> "$f" 2>/dev/null; done; }
+                for f in "$APP" "$S1" "$S2" "$S3" "$S4"; do : > "$f" 2>/dev/null; done
+                w "== HexFiber v@VER@ run $(date 2>/dev/null) =="
+                w "uid=$(id -u 2>&1) id=$(id 2>&1) arg0=$0 pwd=$(pwd 2>/dev/null)"
+                w "selinux=$(getenforce 2>/dev/null) kernel=$(uname -r 2>/dev/null)"
+                w "device=$(getprop ro.product.manufacturer 2>/dev/null) $(getprop ro.product.model 2>/dev/null) board=$(getprop ro.board.platform 2>/dev/null)"
+                w "PATH=$PATH"
+                w "tools: sh=$(command -v sh 2>/dev/null) cp=$(command -v cp 2>/dev/null) cat=$(command -v cat 2>/dev/null) tee=$(command -v tee 2>/dev/null) insmod=$(command -v insmod 2>/dev/null) setenforce=$(command -v setenforce 2>/dev/null)"
+                setenforce 0 2>/dev/null
+                w "selinux now=$(getenforce 2>/dev/null)"
+                P=""
+                for c in /storage/emulated/0/Download/hexfiber /storage/emulated/0/hexfiber /storage/emulated/0/Android/data/gg.superbot.rp6npu/files/hf; do
+                  if sh -n "$c/npu-unlock.sh" 2>/dev/null; then P="$c"; w "payload ok: $c"; break; fi
+                  L=$(ls -ld "$c" 2>&1)
+                  w "payload no: $c -> $L"
+                  if [ -d "$c" ]; then chmod -R 777 "$c" 2>/dev/null; fi
+                  if sh -n "$c/npu-unlock.sh" 2>/dev/null; then P="$c"; w "payload ok after chmod: $c"; break; fi
                 done
-                if [ -n "$FOUND" ]; then
-                  ap "running: sh $FOUND/run.sh $FOUND"
-                  sh "$FOUND/run.sh" "$FOUND"
-                  ap "[trace] launcher done rc=$?"
+                if [ -n "$P" ]; then
+                  L=$(ls -l "$P" 2>&1)
+                  w "payload files:"
+                  w "$L"
+                  D=""
+                  for d in /data/local/tmp/hf /data/local/tmp/hf-$$ "$P/.hf-work" /storage/emulated/0/hf-work; do
+                    mkdir -p "$d/magisk" 2>/dev/null || continue
+                    echo x > "$d/.wtest" 2>/dev/null || continue
+                    D="$d"; break
+                  done
+                  [ -n "$D" ] || D="$P"
+                  w "workdir=$D"
+                  cp -f "$P/npu_unlock" "$D/npu_unlock" 2>/dev/null
+                  cp -f "$P/npu-unlock.sh" "$D/npu-unlock.sh" 2>/dev/null
+                  cp -f "$P/hexfiber_npu.ko" "$D/hexfiber_npu.ko" 2>/dev/null
+                  cp -f "$P"/magisk/* "$D/magisk/" 2>/dev/null
+                  chmod 755 "$D/npu_unlock" "$D/npu-unlock.sh" 2>/dev/null
+                  chmod 644 "$D/hexfiber_npu.ko" 2>/dev/null
+                  if [ ! -s "$D/npu-unlock.sh" ]; then D="$P"; w "copy failed -> running from $P"; fi
+                  w "running: NPU_DIR=$D sh $D/npu-unlock.sh all"
+                  LOGX="$D/hf-run.log"
+                  NPU_DIR="$D" HEXFIBER_FORCE=1 sh "$D/npu-unlock.sh" all > "$LOGX" 2>&1
+                  RC=$?
+                  while IFS= read -r ln; do w "$ln"; done < "$LOGX"
+                  w "== npu-unlock.sh exit=$RC =="
                 else
-                  ap "HexFiber launcher ran, but hexfiber/run.sh was not found. arg0=$0"
-                  ap "-- ls /storage/emulated/0 --"
-                  ap "$(ls -l /storage/emulated/0 2>&1)"
-                  ap "-- ls /storage/emulated/0/Download --"
-                  ap "$(ls -l /storage/emulated/0/Download 2>&1)"
-                  echo "[trace] run.sh NOT FOUND in any candidate" >> "$TR" 2>/dev/null
+                  w "NO readable npu-unlock.sh in any candidate folder"
+                  L=$(ls -l /storage/emulated/0/Download 2>&1)
+                  w "ls Download:"
+                  w "$L"
+                  L=$(ls -l /storage/emulated/0 2>&1)
+                  w "ls root:"
+                  w "$L"
                 fi
+                w "== HexFiber done $(date 2>/dev/null) =="
                 """.replace("@VER@", versionName);
     }
 
@@ -814,8 +838,7 @@ public class MainActivity extends Activity {
                 for (File d : dirs) {
                     append("[app] payload folder: " + d.getAbsolutePath() + " -> " + shortList(d));
                 }
-                append("[app] v1.2.0: probe writes to every sink with builtins only (no /data/local/tmp or cat needed); run.sh picks a writable workdir");
-                append("[app] v1.4.0: payload folder + files chmod'd world-readable; launcher tries 3 folders, chmods, logs what root sees");
+                append("[app] v1.5.0: HexFiber.sh is now the whole driver (no run.sh hop): it finds the payload with 'sh -n', runs npu-unlock.sh all, and copies the log into all 5 report files line by line; Read report shows every copy");
             } catch (Exception e) {
                 append("[app] prepare failed: " + e);
             }
@@ -940,10 +963,11 @@ public class MainActivity extends Activity {
             }
             int shown = 0;
             StringBuilder inner = new StringBuilder();
+            boolean payloadDir = d.equals(PAYLOAD_DIR) || d.equals(PAYLOAD_DIR2);
             for (File f : fs) {
                 if (f.isDirectory()) continue;
                 String n = f.getName().toLowerCase(Locale.US);
-                if (!(n.endsWith(".sh") || n.endsWith(".txt"))) continue;
+                if (!payloadDir && !(n.endsWith(".sh") || n.endsWith(".txt"))) continue;
                 inner.append("[app]   ").append(f.getName()).append("  ").append(f.length()).append(" bytes  readable=")
                         .append(f.canRead()).append("  exec=").append(f.canExecute()).append("  modified=")
                         .append(f.lastModified() > 0 ? fmt.format(new java.util.Date(f.lastModified())) : "?").append('\n');
@@ -964,6 +988,11 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static boolean isReportName(File f) {
+        String n = f.getName().toLowerCase(Locale.US);
+        return n.contains("report") && !n.contains("probe") && !n.contains("trace") && !n.contains("tiny");
+    }
+
     private void readReport() {
         try {
             java.text.SimpleDateFormat fmt = new java.text.SimpleDateFormat("MM-dd HH:mm:ss", Locale.US);
@@ -980,7 +1009,8 @@ public class MainActivity extends Activity {
             cands.add(new File(TINY_TXT));
             cands.add(new File(TINY_TXT2));
             StringBuilder diag = new StringBuilder();
-            File best = null, bestAny = null, found = null;
+            List<File> readable = new ArrayList<>();
+            File found = null;
             for (File f : cands) {
                 String state;
                 if (f.exists() && f.length() > 0) {
@@ -988,34 +1018,45 @@ public class MainActivity extends Activity {
                     state = f.length() + " bytes, " + fmt.format(new java.util.Date(f.lastModified()))
                             + (canRead ? "" : ", NOT readable by the app (use Import file...)");
                     if (found == null) found = f;
-                    if (canRead && (bestAny == null || f.lastModified() > bestAny.lastModified())) bestAny = f;
-                    // v1.3: the full run report always wins over the short probe/tiny/trace breadcrumbs
-                    boolean isReport = !f.getName().contains("probe") && !f.getName().contains("trace")
-                            && !f.getName().contains("tiny");
-                    if (canRead && isReport && (best == null || f.lastModified() > best.lastModified())) best = f;
+                    if (canRead) readable.add(f);
                 } else {
                     state = f.exists() ? "empty (" + fmt.format(new java.util.Date(f.lastModified())) + ")" : "missing";
                 }
                 diag.append(f.getAbsolutePath()).append(" : ").append(state).append('\n');
             }
-            if (best == null) best = bestAny;
-            // helper files the app can read directly even when the report slots stayed empty
+            // v1.5: newest full report first, then any other non-empty candidate whose text differs
+            // (probe / trace / tiny), and always the checked-paths list - nothing the run wrote can hide.
+            readable.sort((x, y) -> {
+                boolean rx = isReportName(x), ry = isReportName(y);
+                if (rx != ry) return rx ? -1 : 1;
+                return Long.compare(y.lastModified(), x.lastModified());
+            });
             StringBuilder helpers = new StringBuilder();
-            for (String p : new String[]{"/storage/emulated/0/iport_log.txt", PROBE_TXT, TRACE_TXT}) {
-                File h = new File(p);
-                if (p.equals(PROBE_TXT) || p.equals(TRACE_TXT)) continue; // already candidates
-                if (h.exists() && h.length() > 0 && h.canRead()) {
-                    helpers.append("\n-- ").append(p).append(" (").append(h.length()).append(" bytes) --\n")
-                            .append(readCapped(h, 3000)).append('\n');
-                }
+            File iport = new File("/storage/emulated/0/iport_log.txt");
+            if (iport.exists() && iport.length() > 0 && iport.canRead()) {
+                helpers.append("\n-- /storage/emulated/0/iport_log.txt (").append(iport.length()).append(" bytes) --\n")
+                        .append(readCapped(iport, 3000)).append('\n');
             }
             String title, body;
-            if (best != null) {
-                String t = readCapped(best, 200000);
-                title = (best.getName().contains("probe") ? "Probe: " : best.getName().contains("trace") ? "Trace: "
-                        : best.getName().contains("tiny") ? "Tiny: " : "Report: ")
-                        + best.length() + " bytes";
-                body = "from " + best.getAbsolutePath() + "\n\n" + t;
+            if (!readable.isEmpty()) {
+                File main = readable.get(0);
+                String mainText = readCapped(main, 100000);
+                StringBuilder sb = new StringBuilder();
+                sb.append("from ").append(main.getAbsolutePath()).append(" (")
+                        .append(main.length()).append(" bytes, ")
+                        .append(fmt.format(new java.util.Date(main.lastModified()))).append(")\n\n")
+                        .append(mainText);
+                for (int i = 1; i < readable.size(); i++) {
+                    File f = readable.get(i);
+                    String t = readCapped(f, 100000);
+                    if (t.equals(mainText)) continue; // the same text went to several sinks
+                    String shownT = t.length() > 3000 ? t.substring(0, 3000) + "\n...(cut)" : t;
+                    sb.append("\n\n---- ").append(f.getName()).append(" @ ").append(f.getAbsolutePath())
+                            .append(" (").append(f.length()).append(" bytes) ----\n").append(shownT);
+                }
+                sb.append("\n\n-- files checked --\n").append(diag).append(helpers);
+                title = "Report: " + main.length() + " bytes";
+                body = sb.toString();
             } else if (found != null) {
                 title = "File exists but the app cannot read it";
                 body = found.getAbsolutePath() + " has " + found.length() + " bytes, but Android scoped storage hides it from the app.\n"
@@ -1025,10 +1066,10 @@ public class MainActivity extends Activity {
                 body = "Looked in:\n" + diag
                         + "\nShared storage the app can list:\n" + scanPublicDirs()
                         + helpers.toString()
-                        + "\nAll of these are empty: the picked script never reached its first write. Run HexFiber-probe.sh\n"
-                        + "(the 0.5 KB test script Prepare writes to Download) and tap Read report again. If that does nothing,\n"
-                        + "run HexFiber-tiny.sh (4 lines, no shebang) next. Also note what the Handheld Settings screen itself\n"
-                        + "showed after you picked the script (error text / toast) - that tells us why the runner skipped it.";
+                        + "\nAll of these are empty: the picked script never reached its first write. Run HexFiber.sh\n"
+                        + "(the driver Prepare writes to Download) and tap Read report again. If that does nothing,\n"
+                        + "run HexFiber-probe.sh (the 0.5 KB test script) next. Also note what the Handheld Settings\n"
+                        + "screen itself showed after you picked the script (error text / toast).";
             }
             append("[app] == " + title + " ==");
             append(body);

@@ -20,22 +20,22 @@ thing as AYN's "Run script as Root" that Thor NPU Kit uses. The picker wants a *
 The entry opens a **file picker** (no text box), so `Prepare` writes a script you can pick:
 
 1. HexFiber → **Prepare (no Magisk)**. It writes the payload folder `Download/hexfiber/` (plus a copy at
-   `/storage/emulated/0/hexfiber/`) with `run.sh`, `npu_unlock`, `npu-unlock.sh`, `hexfiber_npu.ko`, `magisk/`,
-   chmods the folder + every file world-readable/executable (v1.4.0), and writes two small scripts in Download (copies at the storage root):
+   `/storage/emulated/0/hexfiber/`) with `npu_unlock`, `npu-unlock.sh`, `hexfiber_npu.ko`, `magisk/`,
+   chmods the folder + every file world-readable/executable, and writes the scripts in Download (copies at the storage root):
    ```
    /storage/emulated/0/Download/HexFiber-probe.sh   1.5 KB probe (pick this first if anything is off)
-   /storage/emulated/0/Download/HexFiber.sh         0.5 KB launcher -> sh hexfiber/run.sh
+   /storage/emulated/0/Download/HexFiber.sh         3 KB driver: the whole run in ONE picked file (v1.5.0)
    ```
 2. Optional but fast: pick **Downloads → HexFiber-probe.sh** in Handheld Settings → Advanced → Run script as Root,
    then **Read report** — `HexFiber-probe.txt` shows uid, SELinux mode, available tools and which paths root can write.
-   (v1.2.0: the probe appends each step directly to every sink with shell builtins, so it no longer depends on `/data/local/tmp` being writable.)
-3. Pick **Downloads → HexFiber.sh** (or the identical `HexFiber.sh` at the storage root) → run. The launcher tries
-   `Download/hexfiber/run.sh`, `/storage/emulated/0/hexfiber/run.sh` and `Android/data/.../files/hf/run.sh`, runs
-   `chmod -R 777` on a folder it can see but not read, logs what it sees to the report, then hands over to `run.sh`:
-   traces `HexFiber-trace.txt`, copies the payload to a writable workdir, runs `npu-unlock.sh all` and copies the log
-   to every sink that accepts a write.
-4. HexFiber → **Read report** (dialog with Close / Copy / Import file...). It also shows `HexFiber-probe.txt`,
-   `HexFiber-trace.txt` and `iport_log.txt` when the report slots are still empty.
+3. Pick **Downloads → HexFiber.sh** (or the identical `HexFiber.sh` at the storage root) → run. v1.5.0 removed the
+   `run.sh` hop: this one file logs every line to the same five sinks the probe uses (app-internal `report.txt`,
+   `HexFiber-report.txt` at root + Download, `HexFiber-trace.txt` at root + Download) with shell builtins only,
+   finds the payload folder with `sh -n` (a real open, no `test -r`), copies the payload to a writable workdir,
+   runs `npu-unlock.sh all`, then appends that log line by line into the same sinks.
+4. HexFiber → **Read report** (dialog with Close / Copy / Import file...). It shows the newest full report (so the
+   whole run: env → nodes → libs → activate → unlock → perf → status) and appends every other non-empty copy that
+   differs (probe / trace / tiny), plus the list of every path checked.
 
 ## Steps and what "ok" looks like
 
