@@ -19,25 +19,21 @@ thing as AYN's "Run script as Root" that Thor NPU Kit uses. The picker wants a *
 
 The entry opens a **file picker** (no text box), so `Prepare` writes a script you can pick:
 
-1. HexFiber → **Prepare (no Magisk)**. It builds **`HexFiber.sh`** — one file with the whole payload
-   embedded as base64 (binary, `npu-unlock.sh`, `hexfiber_npu.ko`, `magisk/`) — and saves it at:
+1. HexFiber → **Prepare (no Magisk)**. It writes the payload folder `Download/hexfiber/` (plus a copy at
+   `/storage/emulated/0/hexfiber/`) with `run.sh`, `npu_unlock`, `npu-unlock.sh`, `hexfiber_npu.ko`, `magisk/`,
+   and two small scripts in Download (copies at the storage root):
    ```
-   /storage/emulated/0/Download/HexFiber.sh     (copy also at /storage/emulated/0/HexFiber.sh)
+   /storage/emulated/0/Download/HexFiber-probe.sh   1.5 KB probe (pick this first if anything is off)
+   /storage/emulated/0/Download/HexFiber.sh         0.5 KB launcher -> sh hexfiber/run.sh
    ```
-2. **Handheld Settings → Advanced → Run script as Root** → pick **Downloads → HexFiber.sh** → run.
-3. HexFiber → **Read report** (result pops up in a dialog with Close / Copy / Import file...).
+2. Optional but fast: pick **Downloads → HexFiber-probe.sh** in Handheld Settings → Advanced → Run script as Root,
+   then **Read report** — `HexFiber-probe.txt` shows uid, SELinux mode, available tools and which paths root can write.
+3. Pick **Downloads → HexFiber.sh** → run. It traces `HexFiber-trace.txt`, copies the payload to `/data/local/tmp/hf`,
+   runs `npu-unlock.sh all`, and copies the log to every sink that accepts a write.
+4. HexFiber → **Read report** (dialog with Close / Copy / Import file...). It also shows `HexFiber-probe.txt`,
+   `HexFiber-trace.txt` and `iport_log.txt` when the report slots are still empty.
 
-The script needs no other file: it decodes the embedded payload to `/data/local/tmp/hf`, chmods it, runs
-`npu-unlock.sh all`, and logs everything from its first line. The log lands in `/data/local/tmp/hf-report.txt`
-and is then copied to the app's internal `files/report.txt`, `Android/data/gg.superbot.rp6npu/files/report.txt`,
-`Download/HexFiber-report.txt` and `/sdcard/HexFiber-report.txt`. Each target is write-tested first (append test, else
-delete + recreate, chmod 666, chown to the app uid) and only writable ones are teed into — v0.8.0 seeded empty files
-root could not overwrite, which left them blank. `setenforce 0` runs before the tests so root can write app storage.
-**Read report** shows the newest readable copy in a dialog and, when none has data, lists every path it checked with
-`missing` / `empty (time)` / `NOT readable`. Before touching the module the log records uid, SELinux, PATH, which of
-`base64`/`tee`/`insmod`/`setenforce` exist, the sink list and the decoded size of each payload file — so an early stop is visible.
-
-### Steps and what "ok" looks like
+## Steps and what "ok" looks like
 
 ```
 == env        platform: kalama  soc: SM8550  android: 13 ...

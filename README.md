@@ -6,7 +6,7 @@ Turns the **Hexagon NPU (cDSP) on in RAM** on a **Retroid Pocket 6** and puts cD
 > **Retroid Pocket 6 only.** HexFiber checks `ro.board.platform`/`ro.soc.model` (kalama/SM8550) + the
 > Retroid/Pocket 6 model string and disables its buttons on anything else.
 
-## How to run it (v0.9.0) — 4 steps, nothing gets wiped
+## How to run it (v1.0.0) — probe first, then the full run
 
 Same idea as the **AYN Thor NPU Kit**: the RP6 ships a hidden **Run script as Root** entry in
 **Handheld Settings → Advanced**, and HexFiber does everything through it. Bootloader stays locked, data
@@ -14,30 +14,26 @@ stays put, nothing is written to any partition — a reboot puts the device back
 
 1. On the RP6 open **[Releases → latest](../../releases/latest)** → download **`HexFiber.apk`** → install it
    (allow "install unknown apps" for the browser once). If you installed the earlier "RP6 NPU" app, uninstall it first.
-2. Open **HexFiber** → tap **Prepare (no Magisk)**. It writes a single self-contained script,
-   **`HexFiber.sh`**, into **Download** (and a copy at the storage root); the payload is embedded inside it.
-3. Open the RP6's **Handheld Settings → Advanced → Run script as Root** — it asks you to **pick a script
-   file**: choose **Downloads → HexFiber.sh** (or `/sdcard/HexFiber.sh`). No pasting needed.
-4. Back in **HexFiber**, tap **Read report** — the result now pops up in a dialog (Close / Copy / Import file...),
-   so it is visible even if the log box is scrolled away. If it says "no report data yet", tap **Import file...** in
-   the dialog and pick `HexFiber-report.txt` (Download or the storage root) — Android hides files in shared storage
-   that were written by another process, so the import picker reads it directly. **List files** shows which HexFiber
-   files the app itself can see.
+2. Open **HexFiber** → tap **Prepare (no Magisk)**. It now writes:
+   ```
+   /storage/emulated/0/Download/HexFiber-probe.sh   tiny 1.5 KB test script
+   /storage/emulated/0/Download/HexFiber.sh         0.5 KB launcher
+   /storage/emulated/0/Download/hexfiber/           payload folder: run.sh, npu_unlock, npu-unlock.sh, hexfiber_npu.ko, magisk/
+   ```
+   (same files again at `/storage/emulated/0/…` in case the picker opens the storage root)
+3. **STEP 1 — probe.** Handheld Settings → Advanced → Run script as Root → pick **Downloads → HexFiber-probe.sh**.
+   It takes under a second and writes `HexFiber-probe.txt` (uid, SELinux mode, tools, which paths root could write).
+4. Back in **HexFiber** → **Read report** (pops up in a dialog with Close / Copy / Import file...). If it shows the
+   probe output, the runner works and every problem is inside the run script — paste that dialog here.
+5. **STEP 2 — full run.** Pick **Downloads → HexFiber.sh** in the same settings entry, then **Read report** again.
 
-The run's output goes to **five** places. Before running, the script now *tests* each one (append test, else delete
-   and recreate the file, chmod 666, chown to the app uid) and tees only into the ones that actually accepted a write —
-   v0.8.0 pre-created empty app-owned files that root could not overwrite, which is why the files were blank:
-`/data/local/tmp/hf-report.txt`, the app's internal `files/report.txt`, `Android/data/gg.superbot.rp6npu/files/report.txt`,
-`Download/HexFiber-report.txt` and `/sdcard/HexFiber-report.txt`. **Read report** shows the newest one and, when there is
-none, lists every path it checked with its state. The script also logs its uid, SELinux mode, PATH, available
-`base64`/`tee`/`insmod` and the decoded payload sizes **before** it loads the module — so if a run dies early,
-`Read report` (or, if it says "no report yet", the Handheld Settings screen itself) still shows where it stopped.
-
-The script saves where it was written on screen:
-
-```
-/storage/emulated/0/Download/HexFiber.sh   (also /storage/emulated/0/HexFiber.sh)
-```
+Why v1.0.0 split the script up: the 50 KB base64-embedded single file never wrote a byte on the handheld, so the
+new version makes the picked file 0.5 KB (logs a trace to `HexFiber-trace.txt` before anything else) and keeps the
+payload as plain files in `Download/hexfiber/`. The run script copies them to `/data/local/tmp/hf`, runs
+`npu-unlock.sh all`, and copies its log to every sink that accepts a write (`/data/local/tmp/hf-report.txt`,
+app internal, `Android/data/gg.superbot.rp6npu/files/report.txt`, `Download/HexFiber-report.txt`, `/sdcard/HexFiber-report.txt`).
+**Read report** now also reads `HexFiber-probe.txt`, `HexFiber-trace.txt` and `iport_log.txt` directly when the
+report slots are still empty.
 
 ### What that run does
 
