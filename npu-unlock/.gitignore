@@ -1,0 +1,5 @@
+build/
+.gradle/
+local.properties
+npu_unlock
+app/src/main/assets/

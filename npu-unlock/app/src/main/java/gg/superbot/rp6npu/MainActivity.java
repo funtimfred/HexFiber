@@ -1,15 +1,24 @@
 package gg.superbot.rp6npu;
 
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.content.pm.PackageInfo;
 import android.graphics.Typeface;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -18,55 +27,120 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
-/** Single-screen shell for the RP6 NPU unlocker: pushes the native binary + script via root, runs them, streams output. */
+/**
+ * HexFiber - single-screen RP6 NPU unlocker.
+ * Pushes the native binary + script via root, runs them, streams output;
+ * checks GitHub Releases for updates and installs them in-app.
+ */
 public class MainActivity extends Activity {
     private static final String DIR = "/data/local/tmp/npu-unlock";
+    private static final String REPO = "funtimfred/HexFiber";
+    private static final String API_LATEST = "https://api.github.com/repos/" + REPO + "/releases/latest";
+    private static final String[] SU_CANDIDATES = {
+            "/debug_ramdisk/su", "/system/bin/su", "/system/xbin/su", "/sbin/su",
+            "/su/bin/su", "/magisk/.core/bin/su", "su"
+    };
 
     private final ExecutorService pool = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final StringBuilder logBuf = new StringBuilder();
+    private final List<Button> taskButtons = new ArrayList<>();
     private TextView out;
+    private Button updateBtn;
     private boolean pushed = false;
+    private boolean deviceOk = false;
+    private boolean forceDevice = false;
+    private String suPath = null;
+    private String versionName = "?";
+    private String latestTag = null;
+    private String latestApkUrl = null;
+    private File pendingApk = null;
+    private boolean awaitingInstallPermission = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (pi.versionName != null) versionName = pi.versionName;
+        } catch (Exception ignored) { }
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(12);
         root.setPadding(pad, pad, pad, pad);
 
         TextView title = new TextView(this);
-        title.setText("RP6 NPU unlocker  (SM8550 / Hexagon v73)");
+        title.setText("HexFiber");
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setTextSize(16);
+        title.setTextSize(20);
         root.addView(title);
 
-        root.addView(row(
-                btn("Full run", "all"),
-                btn("Status", "status"),
-                btn("Unlock", "unlock")));
-        root.addView(row(
-                btn("Perf", "perf"),
-                btn("Boot module", "module"),
-                btn("Clear", null)));
-        root.addView(btn("env", "env"));
+        TextView sub = new TextView(this);
+        sub.setText("RP6 NPU unlocker \u00b7 SM8550 / Hexagon v73 \u00b7 v" + versionName);
+        sub.setTextSize(12);
+        root.addView(sub);
+
+        final String devSummary = deviceSummary();
+        deviceOk = isRp6();
+        TextView dev = new TextView(this);
+        dev.setText((deviceOk ? "\u2713 RP6 detected: " : "\u2717 Unsupported device: ") + devSummary);
+        dev.setTextSize(12);
+        dev.setTypeface(Typeface.DEFAULT_BOLD);
+        root.addView(dev);
+
+        root.addView(row(taskBtn("Full run", "all"), taskBtn("Status", "status"), taskBtn("Unlock", "unlock")));
+        root.addView(row(taskBtn("Perf", "perf"), taskBtn("Boot module", "module"), btn("Clear", this::clearLog)));
+
+        updateBtn = btn("Update", this::onUpdateClick);
+        root.addView(row(btn("Root check", () -> pool.execute(() -> {
+            suPath = null;
+            String s = ensureRoot();
+            append("[app] root: " + (s != null ? "OK (" + s + ")" : "NOT available - see hints above"));
+        })), taskBtn("env", "env"), updateBtn));
+
+        if (!deviceOk) {
+            root.addView(btn("Force enable on this device", () -> {
+                forceDevice = true;
+                setTasksEnabled(true);
+                append("[app] device guard bypassed (HEXFIBER_FORCE=1) - results are not RP6-verified");
+            }));
+            setTasksEnabled(false);
+        }
 
         ScrollView scroll = new ScrollView(this);
         out = new TextView(this);
         out.setTypeface(Typeface.MONOSPACE);
         out.setTextSize(12);
         out.setTextIsSelectable(true);
-        out.setText("Needs Magisk root (su). Tap Full run first.\n");
         scroll.addView(out);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
         lp.topMargin = pad;
         root.addView(scroll, lp);
         setContentView(root);
+
+        append("[app] HexFiber v" + versionName);
+        append("[app] device: " + devSummary + (deviceOk ? " -> RP6 ok" : " -> NOT a Retroid Pocket 6 (buttons disabled)"));
+        checkForUpdate(false);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (awaitingInstallPermission && pendingApk != null && canInstallPackages()) {
+            startInstaller(pendingApk, latestTag);
+        }
     }
 
     private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
@@ -83,15 +157,22 @@ public class MainActivity extends Activity {
         return r;
     }
 
-    private Button btn(String label, String cmd) {
+    private Button btn(String label, Runnable action) {
         Button b = new Button(this);
         b.setText(label);
         b.setAllCaps(false);
-        b.setOnClickListener(v -> {
-            if (cmd == null) { clearLog(); return; }
-            runTask(cmd);
-        });
+        b.setOnClickListener(v -> action.run());
         return b;
+    }
+
+    private Button taskBtn(String label, String cmd) {
+        Button b = btn(label, () -> runTask(cmd));
+        taskButtons.add(b);
+        return b;
+    }
+
+    private void setTasksEnabled(boolean on) {
+        for (Button b : taskButtons) b.setEnabled(on);
     }
 
     private void clearLog() {
@@ -106,11 +187,136 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void runTask(String cmd) {
-        pool.execute(() -> {
+    // ---------------- device detection (Retroid Pocket 6 only) ----------------
+
+    private boolean isRp6() {
+        String platform = getprop("ro.board.platform").toLowerCase(Locale.US);
+        String soc = getprop("ro.soc.model").toLowerCase(Locale.US);
+        String names = (getprop("ro.product.manufacturer") + " " + getprop("ro.product.brand") + " "
+                + getprop("ro.product.model") + " " + getprop("ro.product.device")).toLowerCase(Locale.US);
+        boolean sm8550 = platform.contains("kalama") || platform.contains("sm8550") || soc.contains("sm8550");
+        boolean retroid = names.contains("retroid") || names.contains("pocket 6") || names.contains("pocket6")
+                || names.contains("pocket_6") || names.contains("rp6");
+        return sm8550 && retroid;
+    }
+
+    private String deviceSummary() {
+        return getprop("ro.product.manufacturer") + " " + getprop("ro.product.model")
+                + " [" + getprop("ro.board.platform") + " / " + getprop("ro.soc.model")
+                + ", Android " + getprop("ro.build.version.release") + "]";
+    }
+
+    private static String getprop(String key) {
+        try {
+            Process p = new ProcessBuilder("/system/bin/getprop", key).redirectErrorStream(true).start();
+            BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
+            String line = r.readLine();
+            p.waitFor();
+            return line == null ? "" : line.trim();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    // ---------------- root / Magisk ----------------
+
+    private String ensureRoot() {
+        if (suPath != null) return suPath;
+        append("[app] root: probing for su - approve the Superuser prompt when Magisk shows it");
+        for (String c : SU_CANDIDATES) {
+            Process p;
             try {
-                if (!pushed) pushPayload();
-                String rootCmd = "sh '" + DIR + "/npu-unlock.sh' " + cmd;
+                p = new ProcessBuilder(c, "-c", "id -u").redirectErrorStream(true).start();
+            } catch (IOException e) {
+                append("[app] root: " + c + " -> not found");
+                continue;
+            }
+            append("[app] root: " + c + " -> launched, waiting up to 90s for Magisk approval");
+            try {
+                if (!p.waitFor(90, TimeUnit.SECONDS)) {
+                    p.destroy();
+                    append("[app] root: " + c + " -> timed out (no prompt answered)");
+                    continue;
+                }
+                String txt = readStream(p.getInputStream()).trim();
+                int rc = p.exitValue();
+                if (rc == 0 && txt.startsWith("0")) {
+                    suPath = c;
+                    append("[app] root: OK via " + c + " (uid " + txt + ")");
+                    return suPath;
+                }
+                append("[app] root: " + c + " -> exit " + rc + (txt.isEmpty() ? " (denied?)" : " -> " + txt));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return null;
+            }
+        }
+        rootHints();
+        return null;
+    }
+
+    private void rootHints() {
+        String mp = magiskPackage();
+        append("[app] root: no working su found. Things to check:");
+        append("[app]  1) Magisk app: " + (mp != null ? "installed (" + mp + ")"
+                : "not visible (not installed, or hidden/repackaged)"));
+        append("[app]  2) Magisk -> Superuser: is HexFiber listed? Turn it on (or remove the entry to force a fresh prompt).");
+        append("[app]  3) Magisk -> Settings -> Superuser access: must be 'Apps and ADB'.");
+        append("[app]  4) Allow 'Display over other apps' for Magisk, or pull down notifications while su runs - on Android 11+ a background request can arrive as a silent notification.");
+        append("[app]  5) If Magisk is hidden (renamed), unhide it, grant HexFiber, then tap Root check.");
+    }
+
+    private String magiskPackage() {
+        for (String pkg : new String[]{"com.topjohnwu.magisk", "io.github.vvb2060.magisk", "io.github.huskydg.magisk"}) {
+            try {
+                getPackageManager().getPackageInfo(pkg, 0);
+                return pkg;
+            } catch (Exception ignored) { }
+        }
+        return null;
+    }
+
+    private int runRoot(String cmd) {
+        String su = ensureRoot();
+        if (su == null) return -1;
+        append("\n$ su -c '" + cmd + "'");
+        try {
+            ProcessBuilder pb = new ProcessBuilder(su, "-c", cmd).redirectErrorStream(true);
+            String path = pb.environment().get("PATH");
+            pb.environment().put("PATH", "/debug_ramdisk:/sbin:/system/bin:/system/xbin:/vendor/bin"
+                    + (path == null ? "" : ":" + path));
+            Process p = pb.start();
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = r.readLine()) != null) append(line);
+            }
+            int rc = p.waitFor();
+            append("[exit " + rc + "]");
+            return rc;
+        } catch (IOException e) {
+            append("[app] su failed: " + e.getMessage());
+            suPath = null;
+            return -1;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return -1;
+        }
+    }
+
+    // ---------------- task runner ----------------
+
+    private void runTask(String cmd) {
+        if (!deviceOk && !forceDevice) {
+            append("[app] blocked: not a Retroid Pocket 6 (see device line above)");
+            return;
+        }
+        pool.execute(() -> {
+            String su = ensureRoot();
+            if (su == null) return;
+            try {
+                if (!pushed && !pushPayload()) return;
+                String rootCmd = (forceDevice && !deviceOk ? "HEXFIBER_FORCE=1 " : "")
+                        + "sh '" + DIR + "/npu-unlock.sh' " + cmd;
                 runRoot(rootCmd);
             } catch (Exception e) {
                 append("[app] " + e);
@@ -118,8 +324,7 @@ public class MainActivity extends Activity {
         });
     }
 
-    /** Copy assets into app files dir, then (as root) into /data/local/tmp/npu-unlock. */
-    private void pushPayload() throws IOException {
+    private boolean pushPayload() throws IOException {
         File base = getFilesDir();
         copyAsset("npu_unlock", new File(base, "npu_unlock"));
         copyAsset("npu-unlock.sh", new File(base, "npu-unlock.sh"));
@@ -134,9 +339,14 @@ public class MainActivity extends Activity {
                 + " && cp " + base + "/magisk/* " + DIR + "/magisk/"
                 + " && chmod 755 " + DIR + "/npu_unlock " + DIR + "/npu-unlock.sh"
                 + " && echo '[app] payload pushed to " + DIR + " uid:' $(id -u)";
-        append("$ su -c 'push payload'");
-        runProcess(new String[]{"su", "-c", cmd});
+        append("[app] pushing payload...");
+        int rc = runRoot(cmd);
+        if (rc != 0) {
+            append("[app] push failed (exit " + rc + ")");
+            return false;
+        }
         pushed = true;
+        return true;
     }
 
     private void copyAsset(String name, File dst) throws IOException {
@@ -147,24 +357,180 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void runRoot(String cmd) throws IOException, InterruptedException {
-        append("\n$ su -c '" + cmd + "'");
-        int rc = runProcess(new String[]{"su", "-c", cmd});
-        append("[exit " + rc + "]");
+    // ---------------- update manager ----------------
+
+    private void onUpdateClick() {
+        String tag = latestTag == null ? "" : latestTag;
+        if (latestApkUrl != null && compareVersions(stripV(tag), versionName) > 0) {
+            downloadAndInstall(latestApkUrl, tag);
+        } else {
+            checkForUpdate(true);
+        }
     }
 
-    private int runProcess(String[] argv) throws IOException {
-        Process p;
+    private void checkForUpdate(boolean announce) {
+        pool.execute(() -> {
+            HttpURLConnection c = null;
+            try {
+                if (announce) append("[update] checking " + API_LATEST);
+                c = (HttpURLConnection) new URL(API_LATEST).openConnection();
+                c.setConnectTimeout(10000);
+                c.setReadTimeout(15000);
+                c.setRequestProperty("Accept", "application/vnd.github+json");
+                c.setRequestProperty("User-Agent", "HexFiber/" + versionName);
+                int code = c.getResponseCode();
+                String body = readStream(code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream());
+                if (code != 200) {
+                    append("[update] GitHub API returned HTTP " + code + (announce ? " " + trim(body, 200) : ""));
+                    return;
+                }
+                JSONObject rel = new JSONObject(body);
+                String tag = rel.optString("tag_name", "");
+                JSONArray assets = rel.optJSONArray("assets");
+                String url = null, name = null;
+                if (assets != null) {
+                    for (int i = 0; i < assets.length(); i++) {
+                        JSONObject a = assets.getJSONObject(i);
+                        String an = a.optString("name", "");
+                        if (an.toLowerCase(Locale.US).endsWith(".apk")) {
+                            url = a.optString("browser_download_url", "");
+                            name = an;
+                            break;
+                        }
+                    }
+                }
+                if (url == null || url.isEmpty()) {
+                    if (announce) append("[update] release " + tag + " has no APK asset");
+                    return;
+                }
+                latestTag = tag;
+                latestApkUrl = url;
+                String remote = stripV(tag);
+                if (compareVersions(remote, versionName) > 0) {
+                    final String t = tag;
+                    append("[update] update available: " + tag + " (installed v" + versionName + ", asset " + name + ")");
+                    ui.post(() -> updateBtn.setText("Install " + t));
+                } else if (announce) {
+                    append("[update] up to date (installed v" + versionName + ", latest release " + tag + ")");
+                }
+            } catch (Exception e) {
+                append("[update] check failed: " + e);
+            } finally {
+                if (c != null) c.disconnect();
+            }
+        });
+    }
+
+    private void downloadAndInstall(String urlStr, String tag) {
+        pool.execute(() -> {
+            HttpURLConnection c = null;
+            try {
+                File dir = new File(getFilesDir(), "updates");
+                if (!dir.exists() && !dir.mkdirs()) throw new IOException("cannot create " + dir);
+                File apk = new File(dir, "update.apk");
+                append("[update] downloading " + urlStr);
+                c = (HttpURLConnection) new URL(urlStr).openConnection();
+                c.setInstanceFollowRedirects(true);
+                c.setConnectTimeout(15000);
+                c.setReadTimeout(30000);
+                c.setRequestProperty("User-Agent", "HexFiber/" + versionName);
+                int code = c.getResponseCode();
+                if (code != 200) {
+                    append("[update] download failed: HTTP " + code);
+                    return;
+                }
+                long total = c.getContentLengthLong();
+                long got = 0, lastPct = -1;
+                try (InputStream in = c.getInputStream(); OutputStream os = new FileOutputStream(apk)) {
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        os.write(buf, 0, n);
+                        got += n;
+                        if (total > 0) {
+                            long pct = got * 100 / total;
+                            if (pct >= lastPct + 25 || (pct == 100 && lastPct != 100)) {
+                                lastPct = pct;
+                                append("[update] " + pct + "% (" + (got / 1024) + " KB)");
+                            }
+                        }
+                    }
+                }
+                append("[update] downloaded " + (got / 1024) + " KB -> " + apk);
+                pendingApk = apk;
+                final String t = tag;
+                ui.post(() -> startInstaller(apk, t));
+            } catch (Exception e) {
+                append("[update] download failed: " + e);
+            } finally {
+                if (c != null) c.disconnect();
+            }
+        });
+    }
+
+    private boolean canInstallPackages() {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.O || getPackageManager().canRequestPackageInstalls();
+    }
+
+    private void startInstaller(File apk, String tag) {
+        if (!canInstallPackages()) {
+            awaitingInstallPermission = true;
+            append("[update] allow 'Install unknown apps' for HexFiber, then come back - install continues automatically");
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getPackageName())));
+            } catch (ActivityNotFoundException e) {
+                append("[update] open Settings -> Apps -> HexFiber -> Install unknown apps and allow it");
+            }
+            return;
+        }
+        awaitingInstallPermission = false;
+        Uri uri = ApkProvider.uriFor(apk.getName());
+        Intent i = new Intent(Intent.ACTION_VIEW);
+        i.setDataAndType(uri, "application/vnd.android.package-archive");
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
         try {
-            p = new ProcessBuilder(argv).redirectErrorStream(true).start();
-        } catch (IOException e) {
-            append("[app] could not start su: " + e.getMessage() + " (is Magisk installed?)");
-            return -1;
+            startActivity(i);
+            append("[update] installer opened for " + tag + " - tap Install");
+        } catch (ActivityNotFoundException e) {
+            append("[update] no installer available: " + e);
         }
-        try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+    }
+
+    private static String stripV(String tag) {
+        if (tag == null) return "";
+        return (tag.startsWith("v") || tag.startsWith("V")) ? tag.substring(1) : tag;
+    }
+
+    private static int compareVersions(String a, String b) {
+        String[] pa = a.split("[^0-9]+");
+        String[] pb = b.split("[^0-9]+");
+        int n = Math.max(pa.length, pb.length);
+        for (int i = 0; i < n; i++) {
+            int x = i < pa.length ? parseIntSafe(pa[i]) : 0;
+            int y = i < pb.length ? parseIntSafe(pb[i]) : 0;
+            if (x != y) return x < y ? -1 : 1;
+        }
+        return 0;
+    }
+
+    private static int parseIntSafe(String s) {
+        try { return Integer.parseInt(s); } catch (Exception e) { return 0; }
+    }
+
+    private static String trim(String s, int max) {
+        if (s == null) return "";
+        s = s.replace('\n', ' ').trim();
+        return s.length() <= max ? s : s.substring(0, max) + "...";
+    }
+
+    private static String readStream(InputStream in) throws IOException {
+        if (in == null) return "";
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
             String line;
-            while ((line = r.readLine()) != null) append(line);
+            while ((line = r.readLine()) != null) sb.append(line).append('\n');
         }
-        try { return p.waitFor(); } catch (InterruptedException e) { return -1; }
+        return sb.toString();
     }
 }

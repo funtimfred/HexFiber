@@ -1,6 +1,6 @@
 id=npu_unlock_rp6
-name=RP6 NPU Unlocker (starter)
-version=v0.1.0
-versionCode=1
-author=you
-description=Flips cDSP domain 3 to unsigned-module mode at boot for SM8550 (Retroid Pocket 6), applies saved sepolicy rules, and pins cdsp devfreq to max.
+name=HexFiber NPU Unlocker
+version=v0.3.0
+versionCode=3
+author=funtimfred
+description=RP6-only (SM8550/kalama): flips cDSP domain 3 to unsigned-module mode at boot, applies saved sepolicy rules, and pins cdsp devfreq to max.

@@ -35,6 +35,23 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Ensure stable signing key (so the in-app updater can install over the old build)
+        run: |
+          mkdir -p signing
+          if [ ! -f signing/hexfiber.jks ]; then
+            keytool -genkeypair -keystore signing/hexfiber.jks -storepass hexfiber -keypass hexfiber \
+              -alias hexfiber -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=HexFiber, OU=RP6, O=HexFiber, C=US"
+            if [ "${{ github.event_name }}" = "push" ]; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add signing/hexfiber.jks
+              git commit -m "Add stable signing key for HexFiber builds [skip ci]"
+              git push
+            fi
+          fi
+          ls -la signing
+
       - name: Set up Android SDK (platform 34, build-tools 34)
         uses: android-actions/setup-android@v3
         with:
@@ -61,22 +78,29 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Build debug APK (installable, debug-signed)
+      - name: Read version
+        id: ver
+        run: |
+          v=$(grep -oE "versionName '[^']+'" app/build.gradle | head -n1 | sed -E "s/versionName '([^']+)'/\1/")
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "HexFiber version $v"
+
+      - name: Build debug APK (installable, signed with the stable key)
         run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Name the artifact
-        run: cp app/build/outputs/apk/debug/app-debug.apk RP6-NPU-unlocker.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk HexFiber.apk
 
       - uses: actions/upload-artifact@v4
         with:
-          name: RP6-NPU-unlocker-apk
-          path: npu-unlock/RP6-NPU-unlocker.apk
+          name: HexFiber-apk
+          path: npu-unlock/HexFiber.apk
 
       - name: Publish to GitHub Releases
         if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'latest' }}
-          name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'latest APK' }}
-          files: npu-unlock/RP6-NPU-unlocker.apk
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: HexFiber v${{ steps.ver.outputs.version }}
+          files: npu-unlock/HexFiber.apk
           generate_release_notes: true
