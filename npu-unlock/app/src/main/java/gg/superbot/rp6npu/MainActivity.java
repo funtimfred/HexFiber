@@ -1,6 +1,7 @@
 package gg.superbot.rp6npu;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -69,6 +70,7 @@ public class MainActivity extends Activity {
     private final StringBuilder logBuf = new StringBuilder();
     private final List<Button> taskButtons = new ArrayList<>();
     private TextView out;
+    private ScrollView scroll;
     private Button updateBtn;
     private boolean pushed = false;
     private boolean deviceOk = false;
@@ -130,17 +132,20 @@ public class MainActivity extends Activity {
             setTasksEnabled(false);
         }
 
-        ScrollView scroll = new ScrollView(this);
         out = new TextView(this);
         out.setTypeface(Typeface.MONOSPACE);
         out.setTextSize(12);
         out.setTextIsSelectable(true);
-        scroll.addView(out);
+        out.setMinimumHeight(dp(220));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         lp.topMargin = pad;
-        root.addView(scroll, lp);
-        setContentView(root);
+        root.addView(out, lp);
+        // the whole page scrolls, so the log box can never be squeezed to zero height
+        // and every new line is reachable in any screen orientation
+        scroll = new ScrollView(this);
+        scroll.addView(root);
+        setContentView(scroll);
 
         append("[app] HexFiber v" + versionName);
         append("[app] device: " + devSummary + (deviceOk ? " -> RP6 ok" : " -> NOT a Retroid Pocket 6 (buttons disabled)"));
@@ -197,7 +202,15 @@ public class MainActivity extends Activity {
         ui.post(() -> {
             logBuf.append(s).append('\n');
             out.setText(logBuf.toString());
+            scrollToEnd();
         });
+    }
+
+    /** Keeps the newest log line in view (twice: once now, once after the text relayouts). */
+    private void scrollToEnd() {
+        if (scroll == null) return;
+        scroll.fullScroll(View.FOCUS_DOWN);
+        ui.post(() -> { if (scroll != null) scroll.fullScroll(View.FOCUS_DOWN); });
     }
 
     // ---------------- device detection (Retroid Pocket 6 only) ----------------
@@ -512,14 +525,31 @@ public class MainActivity extends Activity {
         sb.append("#!/system/bin/sh\n");
         sb.append("# HexFiber v").append(versionName).append(" - root runner for Handheld Settings -> Advanced -> Run script as Root.\n");
         sb.append("# Self-contained: the payload is embedded below (base64), so any copy of this file works.\n");
-        sb.append("# Output goes to /data/local/tmp/hf-report.txt and is copied to the app + Download when done.\n");
+        sb.append("# Output goes to /data/local/tmp/hf-report.txt and is copied to every sink that is actually writable.\n");
+        sb.append("setenforce 0 2>/dev/null; SELBG=$(getenforce 2>/dev/null)\n");
         sb.append("D=/data/local/tmp/hf\n");
         sb.append("LOG=/data/local/tmp/hf-report.txt\n");
         sb.append("REP_INT='").append(internal.getAbsolutePath()).append("'\n");
         sb.append("REP_APP='").append(report.getAbsolutePath()).append("'\n");
         sb.append("REP_DL='").append(PICKER_REPORT).append("'\n");
         sb.append("REP_DL2='").append(PICKER_REPORT2).append("'\n");
-        sb.append("rm -f \"$LOG\" 2>/dev/null || LOG=/storage/emulated/0/HexFiber-report.txt\n");
+        sb.append("APPUID=$(stat -c %u /data/user/0/gg.superbot.rp6npu 2>/dev/null)\n");
+        sb.append("SINK=\"\"\n");
+        sb.append("add_sink() {\n");
+        sb.append("  t=\"$1\"; [ -n \"$t\" ] || return 1\n");
+        sb.append("  case \"$SINK\" in *\"$t\"*) return 0;; esac\n");
+        sb.append("  d=$(dirname \"$t\"); [ -d \"$d\" ] || mkdir -p \"$d\" 2>/dev/null\n");
+        sb.append("  if ! ( echo >> \"$t\" ) 2>/dev/null; then\n");
+        sb.append("    rm -f \"$t\" 2>/dev/null\n");
+        sb.append("    ( : > \"$t\" ) 2>/dev/null || return 1\n");
+        sb.append("  fi\n");
+        sb.append("  chmod 666 \"$t\" 2>/dev/null\n");
+        sb.append("  [ -n \"$APPUID\" ] && chown \"$APPUID\" \"$t\" 2>/dev/null\n");
+        sb.append("  SINK=\"$SINK $t\"; return 0\n");
+        sb.append("}\n");
+        sb.append("add_sink \"$LOG\" || { LOG=/storage/emulated/0/HexFiber-report.txt; add_sink \"$LOG\"; }\n");
+        sb.append("add_sink \"$REP_INT\"; add_sink \"$REP_APP\"; add_sink \"$REP_DL\"; add_sink \"$REP_DL2\"\n");
+        sb.append("[ -n \"$SINK\" ] || SINK=\"$LOG\"\n");
         sb.append("mkdir -p \"$D/magisk\" 2>/dev/null || { D=/data/local/tmp/hf-$$; mkdir -p \"$D/magisk\" 2>/dev/null; }\n");
         sb.append("b64d() {\n");
         sb.append("  if command -v base64 >/dev/null 2>&1; then base64 -d; return $?; fi\n");
@@ -531,16 +561,19 @@ public class MainActivity extends Activity {
         sb.append("u() { b64d > \"$D/$1\"; }\n");
         sb.append("sz() { s=$(wc -c < \"$D/$1\" 2>/dev/null | tr -d ' '); [ \"$s\" = \"$2\" ] && echo \"[hf] payload ok: $1 ($s bytes)\" || echo \"[hf] payload BAD: $1 got ${s:-0} want $2 (base64 decoder missing or script truncated)\"; }\n");
         sb.append("publish() {\n");
+        sb.append("  [ -s \"$LOG\" ] || return 0\n");
         sb.append("  for t in \"$REP_INT\" \"$REP_APP\" \"$REP_DL\" \"$REP_DL2\"; do\n");
         sb.append("    [ \"$t\" != \"$LOG\" ] || continue\n");
-        sb.append("    [ -d \"$(dirname \"$t\")\" ] || mkdir -p \"$(dirname \"$t\")\" 2>/dev/null\n");
-        sb.append("    if cat \"$LOG\" > \"$t\" 2>/dev/null; then chmod 644 \"$t\" 2>/dev/null; chmod 666 \"$t\" 2>/dev/null; chown $(stat -c %u /data/user/0/gg.superbot.rp6npu 2>/dev/null) \"$t\" 2>/dev/null; fi\n");
+        sb.append("    d=$(dirname \"$t\"); [ -d \"$d\" ] || mkdir -p \"$d\" 2>/dev/null\n");
+        sb.append("    if ! cat \"$LOG\" > \"$t\" 2>/dev/null; then rm -f \"$t\" 2>/dev/null; cat \"$LOG\" > \"$t\" 2>/dev/null || continue; fi\n");
+        sb.append("    chmod 666 \"$t\" 2>/dev/null; [ -n \"$APPUID\" ] && chown \"$APPUID\" \"$t\" 2>/dev/null\n");
         sb.append("  done\n");
         sb.append("}\n");
-        sb.append("{\n");
+        sb.append("run_all() {\n");
         sb.append("  echo \"== HexFiber v").append(versionName).append(" root run ==\"\n");
         sb.append("  echo \"[hf] date=$(date 2>/dev/null) uid=$(id -u 2>&1) id=$(id 2>&1)\"\n");
-        sb.append("  echo \"[hf] selinux=$(getenforce 2>/dev/null) kernel=$(uname -r 2>/dev/null) shell=$0\"\n");
+        sb.append("  echo \"[hf] selinux=$SELBG (before setenforce 0) kernel=$(uname -r 2>/dev/null) shell=$0\"\n");
+        sb.append("  echo \"[hf] sinks:$SINK\"\n");
         sb.append("  echo \"[hf] device=$(getprop ro.product.manufacturer 2>/dev/null) $(getprop ro.product.model 2>/dev/null) board=$(getprop ro.board.platform 2>/dev/null)\"\n");
         sb.append("  echo \"[hf] PATH=$PATH\"\n");
         sb.append("  echo \"[hf] tools: base64=$(command -v base64 2>/dev/null || echo MISSING) toybox=$(command -v toybox 2>/dev/null || echo MISSING) tee=$(command -v tee 2>/dev/null || echo MISSING) insmod=$(command -v insmod 2>/dev/null || echo MISSING) setenforce=$(command -v setenforce 2>/dev/null || echo MISSING)\"\n");
@@ -555,11 +588,15 @@ public class MainActivity extends Activity {
         sb.append("  echo \"[hf] running npu-unlock.sh all\"\n");
         sb.append("  sh \"$D/npu-unlock.sh\" all\n");
         sb.append("  echo \"[hexfiber] script exit $?\"\n");
-        sb.append("TEE=\"$LOG\"; [ \"$REP_DL\" != \"$LOG\" ] && TEE=\"$TEE $REP_DL\"; [ \"$REP_DL2\" != \"$LOG\" ] && [ \"$REP_DL2\" != \"$REP_DL\" ] && TEE=\"$TEE $REP_DL2\"\n");
-        sb.append("} 2>&1 | tee $TEE 2>/dev/null\n");
+        sb.append("}\n");
+        sb.append("if command -v tee >/dev/null 2>&1; then\n");
+        sb.append("  run_all 2>&1 | tee $SINK 2>/dev/null\n");
+        sb.append("else\n");
+        sb.append("  run_all 2>&1 >> \"$LOG\" 2>/dev/null || run_all 2>&1\n");
+        sb.append("fi\n");
         sb.append("publish\n");
         sb.append("sync 2>/dev/null || true\n");
-        sb.append("for t in \"$LOG\" \"$REP_INT\" \"$REP_APP\" \"$REP_DL\" \"$REP_DL2\"; do [ -s \"$t\" ] && echo \"[hf] saved: $t ($(wc -c < \"$t\" | tr -d ' ') bytes)\"; done\n");
+        sb.append("for t in \"$LOG\" \"$REP_INT\" \"$REP_APP\" \"$REP_DL\" \"$REP_DL2\"; do [ -s \"$t\" ] && echo \"[hf] saved: $t ($(wc -c < \"$t\" 2>/dev/null | tr -d ' ') bytes)\"; done\n");
         sb.append("echo \"[hexfiber] done\"\n");
         return sb.toString();
     }
@@ -687,10 +724,13 @@ public class MainActivity extends Activity {
         pool.execute(() -> {
             try (InputStream in = getContentResolver().openInputStream(uri)) {
                 String text = readStream(in);
+                String body = text.trim().isEmpty() ? "(empty file - 0 bytes of text)" : text.trim();
                 append("[app] == imported " + uri + " (" + text.length() + " chars) ==");
-                append(text.trim().isEmpty() ? "(empty file)" : text.trim());
+                append(body);
+                ui.post(() -> showTextDialog("Imported " + text.length() + " chars", body));
             } catch (Exception e) {
                 append("[app] import failed: " + e);
+                ui.post(() -> showTextDialog("Import failed", String.valueOf(e)));
             }
         });
     }
@@ -730,6 +770,7 @@ public class MainActivity extends Activity {
     /** Shows the newest report the root run wrote: app internal/external dir, Download, or storage root. */
     private void readReport() {
         try {
+            java.text.SimpleDateFormat fmt = new java.text.SimpleDateFormat("MM-dd HH:mm:ss", Locale.US);
             List<File> cands = new ArrayList<>();
             cands.add(new File(getFilesDir(), "report.txt"));
             File ext = getExternalFilesDir(null);
@@ -737,32 +778,63 @@ public class MainActivity extends Activity {
             cands.add(new File(PICKER_REPORT));
             cands.add(new File(PICKER_REPORT2));
             StringBuilder diag = new StringBuilder();
-            java.text.SimpleDateFormat fmt = new java.text.SimpleDateFormat("MM-dd HH:mm:ss", Locale.US);
-            File best = null;
+            File best = null, found = null;
             for (File f : cands) {
                 String state;
                 if (f.exists() && f.length() > 0) {
-                    state = f.length() + " bytes, " + fmt.format(new java.util.Date(f.lastModified()));
-                    if (best == null || f.lastModified() > best.lastModified()) best = f;
+                    boolean canRead = f.canRead();
+                    state = f.length() + " bytes, " + fmt.format(new java.util.Date(f.lastModified()))
+                            + (canRead ? "" : ", NOT readable by the app (use Import file...)");
+                    if (found == null) found = f;
+                    if (canRead && (best == null || f.lastModified() > best.lastModified())) best = f;
                 } else {
-                    state = f.exists() ? "empty" : "missing";
+                    state = f.exists() ? "empty (" + fmt.format(new java.util.Date(f.lastModified())) + ")" : "missing";
                 }
-                diag.append("[app]   ").append(f.getAbsolutePath()).append(" : ").append(state).append('\n');
+                diag.append(f.getAbsolutePath()).append(" : ").append(state).append('\n');
             }
-            if (best == null) {
-                append("[app] no report yet - looked in:");
-                append(diag.toString().trim());
-                append("[app] (gg.superbot.rp6npu is HexFiber's own install id - kept from v0.1 so updates install in place)");
-                append(scanPublicDirs().trim());
-                append("[app] tap 'Import file...' and pick HexFiber-report.txt (Download or storage root) to read it wherever it landed");
-                append("[app] if the Handheld Settings runner showed its own output or an error, import iport_log.txt or screenshot it");
-                return;
+            String title, body;
+            if (best != null) {
+                String t = readStream(new java.io.FileInputStream(best));
+                title = "Report: " + best.length() + " bytes";
+                body = "from " + best.getAbsolutePath() + "\n\n" + t;
+            } else if (found != null) {
+                title = "Report exists but the app cannot read it";
+                body = found.getAbsolutePath() + " has " + found.length() + " bytes, but Android scoped storage hides it from the app.\n"
+                        + "Tap 'Import file...' and pick that file - the system picker can read it.\n\nLooked in:\n" + diag;
+            } else {
+                title = "No report data yet";
+                body = "Looked in:\n" + diag
+                        + "\nShared storage the app can list:\n" + scanPublicDirs()
+                        + "\nAn 'empty' file means the root run did not write to it: the script writes its log to\n"
+                        + "/data/local/tmp/hf-report.txt first, then copies it to the paths above.\n"
+                        + "Tap 'Import file...' and pick HexFiber-report.txt (Download or storage root), or iport_log.txt\n"
+                        + "(the Handheld Settings runner's own log), to see what the runner actually did.";
             }
-            String t = readStream(new java.io.FileInputStream(best));
-            append("[app] == last run report (" + best.length() + " bytes, " + best.getAbsolutePath() + ") ==");
-            append(t.trim());
+            append("[app] == " + title + " ==");
+            append(body);
+            showTextDialog(title, body);
         } catch (Exception e) {
             append("[app] read report failed: " + e);
+            showTextDialog("Read report failed", String.valueOf(e));
+        }
+    }
+
+    /** Popup so a report/import result is always visible, even when the log box is scrolled off screen. */
+    private void showTextDialog(String title, String body) {
+        try {
+            String msg = body == null ? "" : body;
+            if (msg.length() > 150000) msg = msg.substring(0, 150000) + "\n...(truncated)";
+            final String shown = msg;
+            new AlertDialog.Builder(this)
+                    .setTitle(title)
+                    .setMessage(shown)
+                    .setPositiveButton("Close", null)
+                    .setNeutralButton("Copy", (dialog, which) -> copyText(title, shown))
+                    .setNegativeButton("Import file...", (dialog, which) -> importReportPicker())
+                    .show();
+            scrollToEnd();
+        } catch (Exception e) {
+            append("[app] dialog failed: " + e);
         }
     }
 
@@ -950,5 +1022,3 @@ public class MainActivity extends Activity {
         return sb.toString();
     }
 }
-
-

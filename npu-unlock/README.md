@@ -25,14 +25,17 @@ The entry opens a **file picker** (no text box), so `Prepare` writes a script yo
    /storage/emulated/0/Download/HexFiber.sh     (copy also at /storage/emulated/0/HexFiber.sh)
    ```
 2. **Handheld Settings → Advanced → Run script as Root** → pick **Downloads → HexFiber.sh** → run.
-3. HexFiber → **Read report**.
+3. HexFiber → **Read report** (result pops up in a dialog with Close / Copy / Import file...).
 
 The script needs no other file: it decodes the embedded payload to `/data/local/tmp/hf`, chmods it, runs
 `npu-unlock.sh all`, and logs everything from its first line. The log lands in `/data/local/tmp/hf-report.txt`
 and is then copied to the app's internal `files/report.txt`, `Android/data/gg.superbot.rp6npu/files/report.txt`,
-`Download/HexFiber-report.txt` and `/sdcard/HexFiber-report.txt`. **Read report** shows the newest copy and, when
-none exists, lists every path it checked. Before touching the module the log records uid, SELinux, PATH, which of
-`base64`/`tee`/`insmod`/`setenforce` exist, and the decoded size of each payload file — so an early stop is visible.
+`Download/HexFiber-report.txt` and `/sdcard/HexFiber-report.txt`. Each target is write-tested first (append test, else
+delete + recreate, chmod 666, chown to the app uid) and only writable ones are teed into — v0.8.0 seeded empty files
+root could not overwrite, which left them blank. `setenforce 0` runs before the tests so root can write app storage.
+**Read report** shows the newest readable copy in a dialog and, when none has data, lists every path it checked with
+`missing` / `empty (time)` / `NOT readable`. Before touching the module the log records uid, SELinux, PATH, which of
+`base64`/`tee`/`insmod`/`setenforce` exist, the sink list and the decoded size of each payload file — so an early stop is visible.
 
 ### Steps and what "ok" looks like
 
@@ -77,7 +80,7 @@ installed root manager, an `ls -l` of every `su` path, then probes each path and
 | `cDSP did not reach running` | driver refused firmware start (bad start can reboot the RP6) | save work, reboot, send dmesg lines from report |
 | `still failing ... part defective / cdsp_status: 0` | `frpc-adsprpc.ko` PART_COMP fuse gate (see puzzled-pancake/rp6-npu-unlock §4.4) | next patch: bypass at runtime |
 | `ENOENT` / `cannot exec` on `su` | no Magisk — use **Prepare (no Magisk)**, not the su buttons | |
-| `no report yet` | the Handheld Settings run never happened / failed before tee | pick `Downloads/HexFiber.sh` in Run script as Root and run it again |
+| `no report data yet` / `empty` files | the Handheld Settings run never started, or the runner refused the script | pick `Downloads/HexFiber.sh` in Run script as Root again; Import `iport_log.txt` (the runner's own log) |
 
 ## QNN consumer notes (after the unlock is green)
 
