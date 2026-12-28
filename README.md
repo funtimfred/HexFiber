@@ -6,7 +6,7 @@ Turns the **Hexagon NPU (cDSP) on in RAM** on a **Retroid Pocket 6** and puts cD
 > **Retroid Pocket 6 only.** HexFiber checks `ro.board.platform`/`ro.soc.model` (kalama/SM8550) + the
 > Retroid/Pocket 6 model string and disables its buttons on anything else.
 
-## How to run it (v1.2.0) — probe first, then the full run
+## How to run it (v1.3.0) — probe first, then the full run
 
 Same idea as the **AYN Thor NPU Kit**: the RP6 ships a hidden **Run script as Root** entry in
 **Handheld Settings → Advanced**, and HexFiber does everything through it. Bootloader stays locked, data
@@ -26,6 +26,8 @@ stays put, nothing is written to any partition — a reboot puts the device back
 4. Back in **HexFiber** → **Read report** (pops up in a dialog with Close / Copy / Import file...). If it shows the
    probe output, the runner works and every problem is inside the run script — paste that dialog here.
 5. **STEP 2 — full run.** Pick **Downloads → HexFiber.sh** in the same settings entry, then **Read report** again.
+
+**v1.3.0:** **Read report** now prefers the full run report (`HexFiber-report.txt` / `report.txt`) over the short probe/tiny/trace breadcrumbs, so the dialog after STEP 2 shows the whole run (`env → nodes → libs → activate → unlock → perf → status`). If the full report is missing or unreadable it falls back to probe/tiny/trace as before.
 
 Why v1.0.0 split the script up: the 50 KB base64-embedded single file never wrote a byte on the handheld, so the
 new version makes the picked file 0.5 KB (logs a trace to `HexFiber-trace.txt` before anything else) and keeps the

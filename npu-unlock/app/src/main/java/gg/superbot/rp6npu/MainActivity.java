@@ -938,7 +938,7 @@ public class MainActivity extends Activity {
             cands.add(new File(TINY_TXT));
             cands.add(new File(TINY_TXT2));
             StringBuilder diag = new StringBuilder();
-            File best = null, found = null;
+            File best = null, bestAny = null, found = null;
             for (File f : cands) {
                 String state;
                 if (f.exists() && f.length() > 0) {
@@ -946,12 +946,17 @@ public class MainActivity extends Activity {
                     state = f.length() + " bytes, " + fmt.format(new java.util.Date(f.lastModified()))
                             + (canRead ? "" : ", NOT readable by the app (use Import file...)");
                     if (found == null) found = f;
-                    if (canRead && (best == null || f.lastModified() > best.lastModified())) best = f;
+                    if (canRead && (bestAny == null || f.lastModified() > bestAny.lastModified())) bestAny = f;
+                    // v1.3: the full run report always wins over the short probe/tiny/trace breadcrumbs
+                    boolean isReport = !f.getName().contains("probe") && !f.getName().contains("trace")
+                            && !f.getName().contains("tiny");
+                    if (canRead && isReport && (best == null || f.lastModified() > best.lastModified())) best = f;
                 } else {
                     state = f.exists() ? "empty (" + fmt.format(new java.util.Date(f.lastModified())) + ")" : "missing";
                 }
                 diag.append(f.getAbsolutePath()).append(" : ").append(state).append('\n');
             }
+            if (best == null) best = bestAny;
             // helper files the app can read directly even when the report slots stayed empty
             StringBuilder helpers = new StringBuilder();
             for (String p : new String[]{"/storage/emulated/0/iport_log.txt", PROBE_TXT, TRACE_TXT}) {
