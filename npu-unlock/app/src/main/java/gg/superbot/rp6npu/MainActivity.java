@@ -488,6 +488,10 @@ public class MainActivity extends Activity {
     private static final String PROBE_TXT2 = "/storage/emulated/0/Download/HexFiber-probe.txt";
     private static final String TRACE_TXT = "/storage/emulated/0/HexFiber-trace.txt";
     private static final String TRACE_TXT2 = "/storage/emulated/0/Download/HexFiber-trace.txt";
+    private static final String TINY_SCRIPT = "/storage/emulated/0/Download/HexFiber-tiny.sh";
+    private static final String TINY_SCRIPT2 = "/storage/emulated/0/HexFiber-tiny.sh";
+    private static final String TINY_TXT = "/storage/emulated/0/HexFiber-tiny.txt";
+    private static final String TINY_TXT2 = "/storage/emulated/0/Download/HexFiber-tiny.txt";
     private static final String PAYLOAD_DIR = "/storage/emulated/0/Download/hexfiber";
     private static final String PAYLOAD_DIR2 = "/storage/emulated/0/hexfiber";
     private static final int REQ_IMPORT = 4401;
@@ -545,6 +549,17 @@ public class MainActivity extends Activity {
                 cat "$L" > "$A1" 2>/dev/null
                 cat "$L" > "$A2" 2>/dev/null
                 cat "$L" > "$P1" 2>/dev/null
+                sync 2>/dev/null
+                """.replace("@VER@", versionName);
+    }
+
+    /** 4-line fallback probe with NO shebang: rules out a runner that only handles plain scripts. */
+    private String buildTinyProbeScript() {
+        return """
+                # HexFiber v@VER@ tiny probe - no shebang, 4 lines. Try this if HexFiber-probe.sh does nothing.
+                echo "tiny ok $(date 2>/dev/null) uid=$(id -u 2>&1) arg0=$0" > /storage/emulated/0/HexFiber-tiny.txt
+                echo "tiny ok uid=$(id -u 2>&1)" > /storage/emulated/0/Download/HexFiber-tiny.txt
+                echo "tiny ok uid=$(id -u 2>&1)" > /data/local/tmp/hf-tiny.txt
                 sync 2>/dev/null
                 """.replace("@VER@", versionName);
     }
@@ -677,7 +692,12 @@ public class MainActivity extends Activity {
                     os.write(data);
                 }
                 f.setReadable(true, false);
+                // The Retroid guide for Run script as Root does chmod 755 before picking; a file written
+                // by an app is 0660 (no x bit) and even root cannot exec that, so set it here.
+                f.setExecutable(true, false);
+                f.setWritable(true, false);
                 saved.add(f);
+                append("[app] wrote " + p + " (" + f.length() + " bytes, exec=" + f.canExecute() + ")");
             } catch (Exception e) {
                 append("[app] could not write " + p + ": " + e);
             }
@@ -721,6 +741,7 @@ public class MainActivity extends Activity {
                 }
 
                 List<File> probe = writePickerScript(buildProbeScript(), PROBE_SCRIPT, PROBE_SCRIPT2);
+                List<File> tiny = writePickerScript(buildTinyProbeScript(), TINY_SCRIPT, TINY_SCRIPT2);
                 List<File> saved = writePickerScript(buildLauncherScript(), PICKER_SCRIPT, PICKER_SCRIPT2);
                 copyText("HexFiber script path", saved.isEmpty() ? new File(dirs.get(0), "run.sh").getAbsolutePath()
                         : saved.get(0).getAbsolutePath());
@@ -731,7 +752,11 @@ public class MainActivity extends Activity {
                 } else {
                     append("[app] probe script could not be written to Download; payload is at " + dirs.get(0));
                 }
-                append("[app] STEP 2: back in HexFiber tap 'Read report' (it now also shows HexFiber-probe.txt)");
+                if (!tiny.isEmpty()) {
+                    append("[app] STEP 1b (if the probe does nothing): pick " + tiny.get(0).getAbsolutePath());
+                }
+                append("[app] STEP 2: back in HexFiber tap 'Read report' (shows probe, tiny, trace and report)");
+                append("[app] note: files are now chmod +x (exec=" + (!probe.isEmpty() && probe.get(0).canExecute()) + "); watch what the Handheld Settings screen says after you pick the script");
                 if (!saved.isEmpty()) {
                     append("[app] STEP 3 (full run): pick " + saved.get(0).getAbsolutePath() + " (" + saved.get(0).length() + " bytes)");
                 } else {
@@ -740,7 +765,7 @@ public class MainActivity extends Activity {
                 for (File d : dirs) {
                     append("[app] payload folder: " + d.getAbsolutePath() + " -> " + shortList(d));
                 }
-                append("[app] v1.0.0: the big script is no longer one 50 KB file - the picker only runs a 0.5 KB launcher that calls hexfiber/run.sh");
+                append("[app] v1.1.0: scripts are marked executable (+x) before picking, and a 4-line shebang-free HexFiber-tiny.sh tests the runner");
             } catch (Exception e) {
                 append("[app] prepare failed: " + e);
             }
@@ -760,7 +785,8 @@ public class MainActivity extends Activity {
 
     /** Removes older HexFiber .sh/.txt copies at storage root + Download so only the two current files stay. */
     private void cleanupStaleFiles() {
-        String[] keep = {PICKER_SCRIPT, PICKER_SCRIPT2, PICKER_REPORT, PICKER_REPORT2, PROBE_SCRIPT, PROBE_SCRIPT2};
+        String[] keep = {PICKER_SCRIPT, PICKER_SCRIPT2, PICKER_REPORT, PICKER_REPORT2, PROBE_SCRIPT, PROBE_SCRIPT2,
+                TINY_SCRIPT, TINY_SCRIPT2, TINY_TXT, TINY_TXT2, PROBE_TXT, PROBE_TXT2, TRACE_TXT, TRACE_TXT2};
         for (String d : new String[]{"/storage/emulated/0", "/storage/emulated/0/Download"}) {
             File[] fs = new File(d).listFiles();
             if (fs == null) continue;
@@ -858,7 +884,7 @@ public class MainActivity extends Activity {
                 String n = f.getName().toLowerCase(Locale.US);
                 if (!(n.endsWith(".sh") || n.endsWith(".txt"))) continue;
                 inner.append("[app]   ").append(f.getName()).append("  ").append(f.length()).append(" bytes  readable=")
-                        .append(f.canRead()).append("  modified=")
+                        .append(f.canRead()).append("  exec=").append(f.canExecute()).append("  modified=")
                         .append(f.lastModified() > 0 ? fmt.format(new java.util.Date(f.lastModified())) : "?").append('\n');
                 shown++;
             }
@@ -890,6 +916,8 @@ public class MainActivity extends Activity {
             cands.add(new File(PROBE_TXT2));
             cands.add(new File(TRACE_TXT));
             cands.add(new File(TRACE_TXT2));
+            cands.add(new File(TINY_TXT));
+            cands.add(new File(TINY_TXT2));
             StringBuilder diag = new StringBuilder();
             File best = null, found = null;
             for (File f : cands) {
@@ -918,7 +946,8 @@ public class MainActivity extends Activity {
             String title, body;
             if (best != null) {
                 String t = readCapped(best, 200000);
-                title = (best.getName().contains("probe") ? "Probe: " : best.getName().contains("trace") ? "Trace: " : "Report: ")
+                title = (best.getName().contains("probe") ? "Probe: " : best.getName().contains("trace") ? "Trace: "
+                        : best.getName().contains("tiny") ? "Tiny: " : "Report: ")
                         + best.length() + " bytes";
                 body = "from " + best.getAbsolutePath() + "\n\n" + t;
             } else if (found != null) {
@@ -931,7 +960,9 @@ public class MainActivity extends Activity {
                         + "\nShared storage the app can list:\n" + scanPublicDirs()
                         + helpers.toString()
                         + "\nAll of these are empty: the picked script never reached its first write. Run HexFiber-probe.sh\n"
-                        + "(the 0.5 KB test script Prepare writes to Download) and tap Read report again.";
+                        + "(the 0.5 KB test script Prepare writes to Download) and tap Read report again. If that does nothing,\n"
+                        + "run HexFiber-tiny.sh (4 lines, no shebang) next. Also note what the Handheld Settings screen itself\n"
+                        + "showed after you picked the script (error text / toast) - that tells us why the runner skipped it.";
             }
             append("[app] == " + title + " ==");
             append(body);
