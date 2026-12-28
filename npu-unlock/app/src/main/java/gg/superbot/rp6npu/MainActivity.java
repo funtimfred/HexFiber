@@ -249,6 +249,8 @@ public class MainActivity extends Activity {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return null;
+            } catch (IOException e) {
+                append("[app] root: " + c + " -> read failed: " + e.getMessage());
             }
         }
         rootHints();
