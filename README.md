@@ -6,7 +6,7 @@ Turns the **Hexagon NPU (cDSP) on in RAM** on a **Retroid Pocket 6** and puts cD
 > **Retroid Pocket 6 only.** HexFiber checks `ro.board.platform`/`ro.soc.model` (kalama/SM8550) + the
 > Retroid/Pocket 6 model string and disables its buttons on anything else.
 
-## How to run it (v1.0.0) — probe first, then the full run
+## How to run it (v1.2.0) — probe first, then the full run
 
 Same idea as the **AYN Thor NPU Kit**: the RP6 ships a hidden **Run script as Root** entry in
 **Handheld Settings → Advanced**, and HexFiber does everything through it. Bootloader stays locked, data
@@ -34,6 +34,14 @@ payload as plain files in `Download/hexfiber/`. The run script copies them to `/
 app internal, `Android/data/gg.superbot.rp6npu/files/report.txt`, `Download/HexFiber-report.txt`, `/sdcard/HexFiber-report.txt`).
 **Read report** now also reads `HexFiber-probe.txt`, `HexFiber-trace.txt` and `iport_log.txt` directly when the
 report slots are still empty.
+
+**v1.2.0 probe fix:** the 4-line `HexFiber-tiny.sh` ran, so the runner works and shared storage is writable —
+the bigger `HexFiber-probe.sh` only failed because v1.1 logged every step to `/data/local/tmp` first and then
+copied that file out with `cat`. The v1.2.0 probe appends each step straight into `HexFiber-probe.txt`,
+`Download/HexFiber-probe.txt`, app-internal `report.txt` and `/data/local/tmp/hf-probe.txt` using only shell
+builtins (`echo` / `>>`), with absolute `/system/bin/...` tool paths, so no single unwritable path can hide it.
+`run.sh` now also picks the first writable workdir (`/data/local/tmp/hf`, `/data/local/tmp/hf-$$`,
+`<payload>/.hf-work`, `/storage/emulated/0/hf-work`).
 
 ### What that run does
 

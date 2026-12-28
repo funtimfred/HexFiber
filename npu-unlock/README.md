@@ -28,6 +28,7 @@ The entry opens a **file picker** (no text box), so `Prepare` writes a script yo
    ```
 2. Optional but fast: pick **Downloads → HexFiber-probe.sh** in Handheld Settings → Advanced → Run script as Root,
    then **Read report** — `HexFiber-probe.txt` shows uid, SELinux mode, available tools and which paths root can write.
+   (v1.2.0: the probe appends each step directly to every sink with shell builtins, so it no longer depends on `/data/local/tmp` being writable.)
 3. Pick **Downloads → HexFiber.sh** → run. It traces `HexFiber-trace.txt`, copies the payload to `/data/local/tmp/hf`,
    runs `npu-unlock.sh all`, and copies the log to every sink that accepts a write.
 4. HexFiber → **Read report** (dialog with Close / Copy / Import file...). It also shows `HexFiber-probe.txt`,

@@ -525,31 +525,41 @@ public class MainActivity extends Activity {
         sb.append("sz '").append(dstRel).append("' ").append(size).append("\n");
     }
 
-    /** Tiny probe: proves Run script as Root really executes the picked file, and which paths root can write. */
+    /**
+     * Probe v1.2.0: writes every step straight into all four sinks with shell builtins only (echo + >>),
+     * so the shared copies never depend on /data/local/tmp or on cat/cp being in PATH.
+     * v1.1's probe logged only to /data/local/tmp first and derived the shared copies from it with cat,
+     * so when that one path (or cat) was unavailable the probe left nothing anywhere while tiny still worked.
+     */
     private String buildProbeScript() {
         return """
                 #!/system/bin/sh
-                # HexFiber v@VER@ probe - pick this FIRST in Run script as Root (takes about a second).
-                L=/data/local/tmp/hf-probe.txt
-                A1=/storage/emulated/0/HexFiber-probe.txt
-                A2=/storage/emulated/0/Download/HexFiber-probe.txt
-                P1=/data/user/0/gg.superbot.rp6npu/files/report.txt
-                echo "[probe] start $(date 2>/dev/null) arg0=$0" > "$L" 2>&1
-                echo "[probe] id=$(id 2>&1)" >> "$L"
-                echo "[probe] selinux=$(getenforce 2>&1) kernel=$(uname -r 2>/dev/null)" >> "$L"
-                echo "[probe] device=$(getprop ro.product.model 2>/dev/null) board=$(getprop ro.board.platform 2>/dev/null)" >> "$L"
-                echo "[probe] PATH=$PATH" >> "$L"
-                for t in base64 toybox tee cp insmod setenforce chmod chown; do echo "[probe] tool $t=$(command -v $t 2>/dev/null || echo MISSING)" >> "$L"; done
-                setenforce 0 2>/dev/null
-                echo "[probe] after setenforce=$(getenforce 2>&1)" >> "$L"
-                cat "$L" > "$A1" 2>/dev/null; echo "[probe] write root txt rc=$?" >> "$L"
-                cat "$L" > "$A2" 2>/dev/null; echo "[probe] write Download txt rc=$?" >> "$L"
-                cat "$L" > "$P1" 2>/dev/null; echo "[probe] write app internal rc=$?" >> "$L"
-                ls -l "$A1" "$A2" "$P1" >> "$L" 2>&1
-                cat "$L" > "$A1" 2>/dev/null
-                cat "$L" > "$A2" 2>/dev/null
-                cat "$L" > "$P1" 2>/dev/null
-                sync 2>/dev/null
+                # HexFiber v@VER@ probe - each line is appended to every sink separately (builtin echo only).
+                echo "[probe] v@VER@ start arg0=$0 shell=$KSH_VERSION" > /storage/emulated/0/HexFiber-probe.txt
+                echo "[probe] v@VER@ start arg0=$0 shell=$KSH_VERSION" > /storage/emulated/0/Download/HexFiber-probe.txt
+                echo "[probe] v@VER@ start arg0=$0 shell=$KSH_VERSION" > /data/local/tmp/hf-probe.txt
+                echo "[probe] v@VER@ start arg0=$0 shell=$KSH_VERSION" > /data/user/0/gg.superbot.rp6npu/files/report.txt
+                w() {
+                  echo "$1" 2>/dev/null >> /data/user/0/gg.superbot.rp6npu/files/report.txt
+                  echo "$1" 2>/dev/null >> /storage/emulated/0/HexFiber-probe.txt
+                  echo "$1" 2>/dev/null >> /storage/emulated/0/Download/HexFiber-probe.txt
+                  echo "$1" 2>/dev/null >> /data/local/tmp/hf-probe.txt
+                  return 0
+                }
+                w "step1 id=$(/system/bin/id 2>&1)"
+                w "step1 date=$(/system/bin/date 2>&1)"
+                w "step1 kernel=$(/system/bin/uname -r 2>&1) selinux=$(/system/bin/getenforce 2>&1)"
+                w "step1 device=$(/system/bin/getprop ro.product.model 2>&1) board=$(/system/bin/getprop ro.board.platform 2>&1)"
+                w "step1 PATH=$PATH"
+                w "step2 tools: cat=$(command -v cat 2>/dev/null || echo MISSING) cp=$(command -v cp 2>/dev/null || echo MISSING) chmod=$(command -v chmod 2>/dev/null || echo MISSING) chown=$(command -v chown 2>/dev/null || echo MISSING) tee=$(command -v tee 2>/dev/null || echo MISSING)"
+                w "step2 tools2: insmod=$(command -v insmod 2>/dev/null || echo MISSING) setenforce=$(command -v setenforce 2>/dev/null || echo MISSING) base64=$(command -v base64 2>/dev/null || echo MISSING) stat=$(command -v stat 2>/dev/null || echo MISSING) ls=$(command -v ls 2>/dev/null || echo MISSING) dirname=$(command -v dirname 2>/dev/null || echo MISSING)"
+                w "step3 ls payload: $(/system/bin/ls -l /storage/emulated/0/Download/hexfiber 2>&1)"
+                w "step4 setenforce0 rc=$(/system/bin/setenforce 0 2>&1; echo $?) now=$(/system/bin/getenforce 2>&1)"
+                w "step5 append tmp: $(echo t 2>/dev/null >> /data/local/tmp/hf-probe-w.txt && echo ok || echo FAIL)"
+                w "step5 append Download: $(echo t 2>/dev/null >> /storage/emulated/0/Download/HexFiber-probe-w.txt && echo ok || echo FAIL)"
+                w "step5 append root: $(echo t 2>/dev/null >> /storage/emulated/0/HexFiber-probe-w.txt && echo ok || echo FAIL)"
+                w "step5 append appdata: $(echo t 2>/dev/null >> /data/user/0/gg.superbot.rp6npu/files/probe-w.txt && echo ok || echo FAIL)"
+                w "probe done"
                 """.replace("@VER@", versionName);
     }
 
@@ -625,7 +635,16 @@ public class MainActivity extends Activity {
                 add_sink "$REP_INT"; add_sink "$REP_APP"; add_sink "$REP_DL"; add_sink "$REP_DL2"
                 [ -n "$SINK" ] || SINK="$LOG"
                 echo "[trace] sinks:$SINK" >> "$T" 2>/dev/null
-                mkdir -p "$D/magisk" 2>/dev/null || { D=/data/local/tmp/hf-$$; mkdir -p "$D/magisk" 2>/dev/null; }
+                # v1.2: /data/local/tmp may not be writable from the runner domain - pick the first workdir that takes a write
+                W=""
+                for c in /data/local/tmp/hf /data/local/tmp/hf-$$ "$P/.hf-work" /storage/emulated/0/hf-work; do
+                  mkdir -p "$c/magisk" 2>/dev/null || continue
+                  ( echo x 2>/dev/null > "$c/.wtest" ) 2>/dev/null || continue
+                  W="$c"; break
+                done
+                [ -n "$W" ] || W="$P"
+                D="$W"
+                mkdir -p "$D/magisk" 2>/dev/null
                 publish() {
                   [ -s "$LOG" ] || return 0
                   for t in "$REP_INT" "$REP_APP" "$REP_DL" "$REP_DL2"; do
@@ -765,7 +784,7 @@ public class MainActivity extends Activity {
                 for (File d : dirs) {
                     append("[app] payload folder: " + d.getAbsolutePath() + " -> " + shortList(d));
                 }
-                append("[app] v1.1.0: scripts are marked executable (+x) before picking, and a 4-line shebang-free HexFiber-tiny.sh tests the runner");
+                append("[app] v1.2.0: probe writes to every sink with builtins only (no /data/local/tmp or cat needed); run.sh picks a writable workdir");
             } catch (Exception e) {
                 append("[app] prepare failed: " + e);
             }
